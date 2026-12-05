@@ -369,7 +369,8 @@ class ArchiveReader:
         if self.container == 'zip':
             return self._archive.testzip()
         # A complete factory extraction already checked every member CRC.
-        if self._members is None and self._cached_files is not None and self._all_crcs:
+        if (self._members is None and self._cached_files is not None and self._all_crcs
+                and self._files.issubset(self._cached_files)):
             return None
         self._reset_decoder()
         return self._archive.testzip()

@@ -164,6 +164,17 @@ class ProjectArchiveTests(unittest.TestCase):
                 reader.read('manifest.json')
         self.assertIsNone(reader._cache)
 
+    def test_failed_extraction_does_not_skip_integrity_check(self):
+        _, path = self.pack('lzma2')
+        with ArchiveReader(path) as reader:
+            self.assertTrue(reader._all_crcs)
+            with mock.patch.object(py7zr.SevenZipFile, 'extract', side_effect=OSError('extraction failed')):
+                with self.assertRaisesRegex(OSError, 'extraction failed'):
+                    reader.read('manifest.json')
+            with mock.patch.object(py7zr.SevenZipFile, 'testzip', return_value='damaged-member') as check:
+                self.assertEqual(reader.testzip(), 'damaged-member')
+                check.assert_called_once_with()
+
     def test_read_after_full_crc_test_restarts_the_seven_zip_decoder(self):
         _, path = self.pack('lzma2')
         with ArchiveReader(path) as reader:
