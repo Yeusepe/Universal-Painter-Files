@@ -58,6 +58,18 @@ class RasterResourceTests(unittest.TestCase):
         self.assertEqual((width, height), (1, 1))
         self.assertEqual(bgra, bytes([30, 20, 10, 40]))
 
+    def test_palette_png_preserves_trns_alpha(self):
+        png = (
+            rr.PNG_SIG
+            + _chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 1, 8, 3, 0, 0, 0))
+            + _chunk(b"PLTE", bytes([10, 20, 30, 40, 50, 60]))
+            + _chunk(b"tRNS", bytes([0, 123]))
+            + _chunk(b"IDAT", zlib.compress(bytes([0, 0, 1])))
+            + _chunk(b"IEND", b"")
+        )
+
+        self.assertEqual(rr.png_to_bgra8(png), (2, 1, bytes([30, 20, 10, 0, 60, 50, 40, 123])))
+
     def test_16_bit_grayscale_uses_lum16_little_endian(self):
         png = png_16(2, 1, 0, [0x1234, 0xABCD])
         width, height, pixels, fmt, pitch, flags, alpha = rr.png_to_painter_pixels(png)

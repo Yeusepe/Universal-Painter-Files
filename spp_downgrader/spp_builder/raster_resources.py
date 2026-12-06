@@ -109,7 +109,9 @@ def _decode_png(data):
             (16, 4): c.SPNG_FMT_RGBA16,
             (16, 6): c.SPNG_FMT_RGBA16,
         }
-        pixels = c.spng_decode_image_bytes(data, formats[(bit_depth, color_type)])
+        output_format = formats[(bit_depth, color_type)]
+        # Preserve palette transparency without changing the explicit 16-bit formats.
+        pixels = c.spng_decode_image_bytes(data, output_format, c.SPNG_DECODE_TRNS)
     except Exception as e:
         raise RasterResourceError(f"could not decode PNG: {e}") from e
     if pixels.ndim == 2:
