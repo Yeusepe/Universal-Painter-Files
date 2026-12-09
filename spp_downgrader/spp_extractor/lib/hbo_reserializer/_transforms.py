@@ -561,11 +561,41 @@ class TransformMixin:
             return (("array", (ek, nelems)), tc) if nelems is not None else (val, tc)
         return val, tc
 
+    def _legacy_decal_projection(self, obj_name, fields):
+        import numpy as np
+
+        out = list(fields)
+        if self._get_field(out, "color") is None:
+            self._set_field_simple(out, "color", 3, ("primitive", 3, struct.pack('<3f', 1, 1, 1)))
+        if self._get_field(out, "projViewInvMatrix") is None:
+            projection = self._get_field(out, "projectionMatrix")
+            view = self._get_field(out, "viewMatrix")
+            raw = b'\x00' * 64
+            try:
+                if any(f is None or f[2][:2] != ("primitive", 14) or len(f[2][2]) != 64
+                       for f in (projection, view)):
+                    raise ValueError("missing or invalid projection/view matrix")
+                # shortcut: column-major projection * view is inferred; verify with paired 12.2/12.1 saves.
+                p, v = (np.frombuffer(f[2][2], dtype='<f4').reshape((4, 4), order='F')
+                        .astype(np.float64) for f in (projection, view))
+                with np.errstate(over='raise', invalid='raise'):
+                    inverse = np.linalg.inv(p @ v).astype('<f4')
+                if not np.isfinite(inverse).all():
+                    raise ValueError("non-finite inverse projection/view matrix")
+                raw = inverse.tobytes(order='F')
+            except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
+                print(f"Warning: {obj_name}: {exc}; using the legacy empty projection matrix.")
+            self._set_field_simple(out, "projViewInvMatrix", 14, ("primitive", 14, raw))
+        return [f for f in out if f[0] not in ("projectionMatrix", "viewMatrix")]
+
     def _apply_field_xforms(self, obj_name, fields4):
         """Per-field downgrades, applied before runtime.TYPE_RENAME/schema projection (keyed by
         source type+field): runtime.FIELD_RETYPE resizes a primitive whose type/width changed
         across versions (e.g. channelTypes 16B->8B, truncating to the target width);
         runtime.FIELD_RENAME renames a member so it survives projection under the new name."""
+        projection_rule = runtime.FIELD_VALUE_TRANSFORM.get(f"{obj_name}.projectionMatrix", {})
+        if projection_rule.get("op") == "legacy_decal_projection":
+            fields4 = self._legacy_decal_projection(obj_name, fields4)
         out = None
         for idx in range(len(fields4)):
             f = fields4[idx]

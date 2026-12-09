@@ -1,0 +1,44 @@
+{
+  "from": "12.2",
+  "to": "12.1",
+  "_comment": "Targeted decal-hit compatibility from the reported 12.2 changes and member layouts observed in a native 12.1.2 project. Other types pass through; this is not a complete 12.2 format comparison. Matrix reconstruction assumes column-major projection * view. Validate against a real 12.2 project before release.",
+  "source_format": "registry",
+  "target_format": "registry",
+  "target_max_data_version": 91,
+  "data_version_map": {
+    "baking/baking.ini": 24,
+    "editor/camera.ini": 2,
+    "editor/colorprofile.ini": 0,
+    "editor/iraysettings2.ini": 2,
+    "editor/layersstackstate2.bin": 2,
+    "editor/posteffects.ini": 9,
+    "editor/viewersettings2.ini": 30,
+    "paint/default_material.bin": 91,
+    "paint/document.bin": 91
+  },
+  "field_value_transform": {
+    "DataDecalHitRect.projectionMatrix": { "op": "legacy_decal_projection" },
+    "DataDecalHitPunctual.projectionMatrix": { "op": "legacy_decal_projection" }
+  },
+  "blacklist": [
+    "DataDecalHitRect.flags",
+    "DataDecalHitRect.restrictToQuads",
+    "DataDecalHitRect.collisionMode",
+    "DataDecalHitRect.occlusionCulling",
+    "DataDecalHitRect.paintThrough",
+    "DataDecalHitPunctual.flags",
+    "DataDecalHitPunctual.restrictToQuads",
+    "DataDecalHitPunctual.collisionMode",
+    "DataDecalHitPunctual.occlusionCulling"
+  ],
+  "schema": {
+    "DataDecalHitRect": [
+      "color", "duplicateCount", "duplicateMatrix", "granularity", "position0", "position1",
+      "projViewInvMatrix", "uid", "viewType"
+    ],
+    "DataDecalHitPunctual": [
+      "color", "duplicateCount", "duplicateMatrix", "granularity", "paintThrough", "position",
+      "projViewInvMatrix", "uid", "viewType"
+    ]
+  }
+}
