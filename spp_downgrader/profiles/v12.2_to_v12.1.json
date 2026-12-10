@@ -1,7 +1,7 @@
 {
   "from": "12.2",
   "to": "12.1",
-  "_comment": "Targeted decal-hit compatibility from the reported 12.2 changes and member layouts observed in a native 12.1.2 project. Other types pass through; this is not a complete 12.2 format comparison. Matrix reconstruction assumes column-major projection * view. Validate against a real 12.2 project before release.",
+  "_comment": "Decal-hit compatibility from the reported 12.2 changes and member layouts observed in a native 12.1.2 project. v12.1_schema.json is v12_schema.json plus the 12.1 member changes seen in native v12.1.0/v12.1.4 projects, so every 12.1 type is projected and required members are synthesized from v12_defaults.json. Matrix reconstruction assumes column-major projection * view. Validate against a real 12.2 project before release.",
   "source_format": "registry",
   "target_format": "registry",
   "target_max_data_version": 91,
@@ -31,14 +31,6 @@
     "DataDecalHitPunctual.collisionMode",
     "DataDecalHitPunctual.occlusionCulling"
   ],
-  "schema": {
-    "DataDecalHitRect": [
-      "color", "duplicateCount", "duplicateMatrix", "granularity", "position0", "position1",
-      "projViewInvMatrix", "uid", "viewType"
-    ],
-    "DataDecalHitPunctual": [
-      "color", "duplicateCount", "duplicateMatrix", "granularity", "paintThrough", "position",
-      "projViewInvMatrix", "uid", "viewType"
-    ]
-  }
+  "schema_file": "v12.1_schema.json",
+  "defaults_file": "v12_defaults.json"
 }

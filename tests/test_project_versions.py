@@ -45,6 +45,16 @@ class ProjectVersionTests(unittest.TestCase):
                 self.assertEqual(_painter_version(_parse_project_settings(
                     settings_bytes(created=(11, 1, 8), saved=saved))), expected)
 
+    def test_painter_12_2_step_projects_onto_full_12_1_schema(self):
+        step = migration_profile.load('v12.2_to_v12.1')
+        v12 = migration_profile.load('v12.1_to_v12')
+        # A partial schema made every unlisted layer-stack type look unsupported, so 12.1
+        # targets were raster-baked into fills that lacked required members like symmetry.
+        self.assertLessEqual(set(v12.schema), set(step.schema))
+        self.assertIn('symmetry', step.schema['DataActionFill'])
+        self.assertIn('symmetry', step.schema_defaults['DataActionFill'])
+        self.assertEqual(step.data_version_map['paint/document.bin'], 91)
+
     def test_creation_fallback_and_full_width_patch(self):
         self.assertEqual(_painter_version(_parse_project_settings(
             settings_bytes(created=(12, 1, 300), saved=()))), dict(major=12, minor=1, patch=300))
