@@ -226,6 +226,48 @@ class RasterReplaceTests(unittest.TestCase):
         self.assertEqual(len(sources), 2)
         self.assertEqual([int_field(s[1], "channelTypes") for s in sources], [1, 1 << 13])
 
+    def test_synthesized_masks_follow_source_channel_mask_width(self):
+        from lib.hbo_reserializer._transforms import _narrow_channel_mask
+
+        def replaced_fill(source_code):
+            root = channel_doc(0)
+            mask = (1).to_bytes(16 if source_code == 22 else 8, "little")
+            root[1][1] = field("layers", arr(obj("DataLayerColor", [
+                field("uid", prim(12, 42), 12),
+                field("channelTypes", ("primitive", source_code, mask), source_code),
+                field("actions", oval(obj("DataStackActions", [
+                    field("uid", prim(12, 100), 12),
+                    field("items", arr(obj("DataActionGeneratorFancy", [
+                        field("uid", prim(12, 70), 12),
+                    ])), 19),
+                ]))),
+            ])), 19)
+            root, stats = rr.apply_raster_replacements(
+                root,
+                {"rf_action": [
+                    {"url": "/base.image", "kind": "content", "channel": "basecolor"},
+                    {"url": "/user2.image", "kind": "content", "channel": "user2"},
+                ]},
+                requests=[{"id": "rf_action", "scope": "content_action", "object_uid": 70}],
+            )
+            self.assertEqual(stats["content_actions_replaced"], 1)
+            layer = root[1][1][2][1][1][0][1]
+            return get_field(get_field(layer, "actions")[2][1], "items")[2][1][1][0][1]
+
+        legacy = get_field(replaced_fill(12), "channelTypes")
+        self.assertEqual(legacy[1], 12)
+        self.assertEqual(rr._primitive_int(legacy[2]), 1 | (1 << 16))
+
+        wide_fill = replaced_fill(22)
+        wide = get_field(wide_fill, "channelTypes")
+        self.assertEqual((wide[1], wide[2][1], len(wide[2][2])), (22, 22, 16))
+        self.assertEqual(rr._primitive_int(wide[2]), 1 | (1 << 66))
+        for source in get_field(wide_fill, "sources")[2][1][1]:
+            self.assertEqual(get_field(source[1], "channelTypes")[1], 22)
+        # Older targets narrow code 22 back to the legacy layout.
+        self.assertEqual(int.from_bytes(_narrow_channel_mask(wide[2][2], 8), "little"),
+                         1 | (1 << 16))
+
     def test_group_replacement_uses_group_scope_assets(self):
         root = channel_doc(0)
         group = obj("DataActionGroup", [

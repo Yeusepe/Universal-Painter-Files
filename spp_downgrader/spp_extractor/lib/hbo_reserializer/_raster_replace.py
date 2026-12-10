@@ -5,6 +5,7 @@ layer and replaces only `maskActions`; local content fallbacks replace either an
 unsupported source inside an existing fill action or one unsupported action/group
 inside a stack.
 """
+import contextvars
 import copy
 import struct
 
@@ -144,6 +145,45 @@ def _prim(type_code, raw):
 
 def _p_i64(value):
     return _prim(12, struct.pack("<q", int(value)))
+
+
+# Painter 12.1 widened channel masks to 128-bit primitives (code 22) with user channels at
+# bits 64..71. Synthesized masks follow the source document: when it already stores code-22
+# masks they are written the same way and the profile's primitive_retype narrows them for
+# older targets; otherwise they stay legacy 64-bit masks (code 12, user channels at 14..21).
+_WIDE_MASKS = contextvars.ContextVar("uspp_wide_channel_masks", default=False)
+_WIDE_MASK_CODE = 22
+_LEGACY_MASK_CODE = 12
+_WIDE_USER_CHANNEL_START = 64
+
+
+def _mask_field(value):
+    if not _WIDE_MASKS.get():
+        return ("channelTypes", _LEGACY_MASK_CODE, _p_i64(value))
+    value = int(value)
+    user_bits = ((1 << _LEGACY_USER_CHANNEL_COUNT) - 1) << _LEGACY_USER_CHANNEL_START
+    users = (value & user_bits) >> _LEGACY_USER_CHANNEL_START
+    wide = (value & ~user_bits) | (users << _WIDE_USER_CHANNEL_START)
+    return ("channelTypes", _WIDE_MASK_CODE, _prim(_WIDE_MASK_CODE, wide.to_bytes(16, "little")))
+
+
+def _uses_wide_channel_masks(root):
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, tuple) or len(node) != 2 or not isinstance(node[1], list):
+            continue
+        for field in node[1]:
+            if len(field) < 3:
+                continue
+            value = field[2]
+            if field[0] == "channelTypes" and value and value[0] == "primitive":
+                return value[1] == _WIDE_MASK_CODE
+            if value and value[0] == "object":
+                stack.append(value[1])
+            elif value and value[0] == "array" and value[1][0] == "object":
+                stack.extend(e[1] for e in value[1][1] if e and e[0] == "object")
+    return False
 
 
 def _p_i32(value):
@@ -293,7 +333,7 @@ def _bitmap_source(url, channel_mask, uid_gen):
     ])
     return ("DataSourceBitmap", [
         ("uid", 12, _p_i64(uid_gen.next())),
-        ("channelTypes", 12, _p_i64(channel_mask)),
+        _mask_field(channel_mask),
         ("opacity", 1, _p_float(1.0)),
         ("bitmap", 18, ("object", bitmap)),
     ])
@@ -326,7 +366,7 @@ def _bitmap_fill_action(entries, channel_lookup, uid_gen, label):
         return None, skipped
     return ("DataActionFill", [
         ("uid", 12, _p_i64(uid_gen.next())),
-        ("channelTypes", 12, _p_i64(combined_mask)),
+        _mask_field(combined_mask),
         ("enabled", 10, _p_bool(True)),
         ("filtering", 9, _p_i32(2)),
         ("projection", 9, _p_i32(0)),
@@ -338,7 +378,7 @@ def _bitmap_fill_action(entries, channel_lookup, uid_gen, label):
 def _bitmap_fill_stack(url, uid_gen):
     fill = ("DataActionFill", [
         ("uid", 12, _p_i64(uid_gen.next())),
-        ("channelTypes", 12, _p_i64(0)),
+        _mask_field(0),
         ("enabled", 10, _p_bool(True)),
         ("filtering", 9, _p_i32(2)),
         ("projection", 9, _p_i32(0)),
@@ -615,9 +655,18 @@ def _empty_stats():
 
 
 def apply_raster_replacements(root, replacements, *, dataset=None, target=None, requests=None):
-    stats = _empty_stats()
     if not replacements:
-        return root, stats
+        return root, _empty_stats()
+    token = _WIDE_MASKS.set(_uses_wide_channel_masks(root))
+    try:
+        return _apply_raster_replacements(
+            root, replacements, dataset=dataset, target=target, requests=requests)
+    finally:
+        _WIDE_MASKS.reset(token)
+
+
+def _apply_raster_replacements(root, replacements, *, dataset=None, target=None, requests=None):
+    stats = _empty_stats()
 
     (
         mask_entries,
