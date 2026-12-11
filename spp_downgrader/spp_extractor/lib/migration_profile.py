@@ -10,11 +10,14 @@ format), named by `source_format` / `target_format` in the profile. We currently
 ship the "registry" parser (v11) and "inline" writer (v10); older inline targets
 (v9/v8) likely reuse the inline writer with only profile data changing.
 
-Select a profile with the SPP_PROFILE env var (default: v11_to_v10).
+Select a migration profile explicitly with SPP_PROFILE. Inspection and packing
+do not load an unrelated default migration.
 """
 import os
 import re
 import json
+import fnmatch
+from copy import copy
 
 _LIB_DIR = os.path.dirname(__file__)
 _DEFAULT_PROFILE_DIR = os.path.normpath(os.path.join(_LIB_DIR, "..", "..", "profiles"))
@@ -34,6 +37,7 @@ class MigrationProfile:
     def __init__(self, data, base_dir):
         self.data = data
         self.base_dir = base_dir
+        self._steps = None
         search = [base_dir, _LIB_DIR]
         # schema/baking_schema can be inlined or referenced by file
         self.schema = data.get("schema")
@@ -55,21 +59,19 @@ class MigrationProfile:
                 baking = json.load(f)
         self.baking_schema = {k: [tuple(x) for x in v] for k, v in (baking or {}).items()}
 
-        # defaults: type -> {member: {kind, code, value(hex)}}; used to synthesize a
-        # required member the source lacks (older readers error on a missing member).
+        # Explicit migration values, never inferred from observed project samples.
         defaults = data.get("defaults")
         if defaults is None and data.get("defaults_file"):
-            try:
-                with open(_resolve(data["defaults_file"], search), "r", encoding="utf-8") as f:
-                    defaults = json.load(f)
-            except Exception:
-                defaults = {}
+            with open(_resolve(data["defaults_file"], search), "r", encoding="utf-8") as f:
+                defaults = json.load(f)
         self.schema_defaults = defaults or {}
-        # defaults_add: default values (from genuine target-version files) for the
-        # synthesized members of schema_add types. Merged per-type so existing defaults win
-        # only where not provided here.
+        # Overrides can supply an explicit value for a hand-authored migration rule.
         for t, defs in (data.get("defaults_add") or {}).items():
             self.schema_defaults.setdefault(t, {}).update(defs)
+
+    @property
+    def steps(self):
+        return self._steps or (self,)
 
     @property
     def type_rename(self):
@@ -129,6 +131,25 @@ class MigrationProfile:
     def target_max_data_version(self):
         return int(self.data.get("target_max_data_version", 0))
 
+    def data_version_for(self, dataset_path, source_version):
+        """Follow actual dataset names and version rules through each step."""
+        version = source_version
+        for step in self.steps:
+            dataset_path = step.dataset_renames.get(dataset_path, dataset_path)
+            mapped = step.data_version_map.get(dataset_path)
+            if mapped is not None:
+                version = mapped
+                continue
+            for pattern, cap in step.data_version_map.items():
+                if dataset_path is not None and '*' in pattern and fnmatch.fnmatchcase(dataset_path, pattern):
+                    version = min(version, cap) if isinstance(version, int) else cap
+                    break
+            else:
+                cap = step.target_max_data_version
+                if cap:
+                    version = min(version, cap) if isinstance(version, int) else cap
+        return version if isinstance(version, int) else 20
+
 
 def _merge_override(base, ov):
     """Deep-merge a hand-authored override onto an auto-generated base: dicts merge
@@ -150,11 +171,8 @@ def _load_path(path):
     # profile stays freely regenerable by automap. Overrides win / extend.
     ov_path = path[:-5] + ".overrides.json" if path.endswith(".json") else path + ".overrides.json"
     if os.path.exists(ov_path):
-        try:
-            with open(ov_path, "r", encoding="utf-8") as f:
-                data = _merge_override(data, json.load(f))
-        except Exception:
-            pass
+        with open(ov_path, "r", encoding="utf-8") as f:
+            data = _merge_override(data, json.load(f))
     return MigrationProfile(data, os.path.dirname(os.path.abspath(path)))
 
 
@@ -172,10 +190,12 @@ def _compose_rename(d1, d2):
 
 
 def _compose(chain):
-    """Collapse an ordered chain of adjacent-step profiles into one effective
-    profile. Transforms run on the decoded tree, so the chain is equivalent to:
-    compose renames transitively, union blacklists, project to the LAST target's
-    schema/versions. No per-pair file needed -- any pair composes from the links."""
+    """Retain ordered execution steps with a summary for planning/reporting.
+
+    Only bare dataset/type names compose transitively. Qualified field rules and
+    value conversions cannot be collapsed into one transform pass.
+    """
+    chain = [step for profile in chain for step in profile.steps]
     if len(chain) == 1:
         return chain[0]
     last = chain[-1]
@@ -194,21 +214,21 @@ def _compose(chain):
     merged['data_version_map'] = {}
     for step in chain:
         merged['data_version_map'].update(step.data_version_map)
-    for key in ("type_rename", "baking_tweak_rename", "baking_baker_id_rename", "dataset_renames", "field_rename"):
+    for key in ("type_rename", "dataset_renames"):
         acc = {}
         for step in chain:
             acc = _compose_rename(acc, step.data.get(key, {}))
         merged[key] = acc
-    # field_retype/field_rekind/field_value_transform/primitive_retype aren't names -> last-wins
-    for key in ("field_retype", "field_rekind", "field_value_transform", "primitive_retype"):
+    # These summary keys describe coverage/losses; execution uses each real step.
+    for key in ("field_rename", "baking_tweak_rename", "baking_baker_id_rename",
+                "field_retype", "field_rekind", "field_value_transform", "primitive_retype"):
         acc = {}
         for step in chain:
             acc.update(step.data.get(key, {}))
         merged[key] = acc
-    eff = MigrationProfile(merged, last.base_dir)
-    eff.schema = last.schema            # project straight to final target
-    eff.baking_schema = last.baking_schema
-    eff.schema_defaults = last.schema_defaults
+    eff = copy(last)  # Reuse the loaded final schema/defaults without reopening them.
+    eff.data = merged
+    eff._steps = tuple(chain)
     return eff
 
 
@@ -277,57 +297,7 @@ def _major_baseline_profile(major, profile_dir=None):
     sources = sorted((frm for frm, tos in edges.items() if target in tos), key=_vkey)
     if not sources:
         return None
-    prof = _load_path(edges[sources[0]][target])
-    supported = _target_sample_types()
-    if supported:
-        kept = [t for t in prof.data.get("blacklist", []) if t not in supported]
-        if kept != prof.data.get("blacklist", []):
-            prof.data = dict(prof.data, blacklist=kept)
-    return prof
-
-
-_SAMPLE_TYPES_CACHE = {}
-
-
-def _target_sample_types():
-    exe = os.environ.get("SPP_TARGET_BINARY")
-    if not exe:
-        return frozenset()
-    if exe in _SAMPLE_TYPES_CACHE:
-        return _SAMPLE_TYPES_CACHE[exe]
-    found = set()
-    try:
-        import glob as _glob, struct as _struct
-        import h5py
-        from lib.hbo_reserializer.serializer import HBOSerializer
-        samples = os.path.join(os.path.dirname(exe), "resources", "samples")
-        for path in _glob.glob(os.path.join(samples, "*.spp")):
-            try:
-                f = h5py.File(path, "r")
-            except Exception:
-                continue
-            def _visit(_n, o):
-                if not isinstance(o, h5py.Dataset):
-                    return
-                try:
-                    raw = bytes(o[()])
-                except Exception:
-                    return
-                if len(raw) < 12 or _struct.unpack("<III", raw[:12])[1] != 1:
-                    return
-                try:
-                    for d in HBOSerializer(raw).registry_defs:
-                        if d.get("name"):
-                            found.add(d["name"])
-                except Exception:
-                    pass
-            f.visititems(_visit)
-            f.close()
-    except Exception:
-        found = set()
-    result = frozenset(found)
-    _SAMPLE_TYPES_CACHE[exe] = result
-    return result
+    return _load_path(edges[sources[0]][target])
 
 
 def _find_path(edges, frm, to):
@@ -360,7 +330,7 @@ def load(name=None):
 
     direct = os.path.join(profile_dir, name if name.endswith(".json") else name + ".json")
     if os.path.exists(direct):
-        return _load_one(name, profile_dir)        # an explicit/adjacent file wins
+        return _load_path(direct)                 # use the path already resolved
 
     m = re.fullmatch(r"v(.+?)_to_v(.+)", os.path.basename(name).replace(".json", ""))
     if not m:
@@ -451,11 +421,5 @@ def above_floor(intro_label, floor_label):
     return _vkey(intro_label) > _vkey(floor_label)
 
 
-# Active profile, loaded once. Falls back to an empty profile so a missing file
-# degrades to no-op transforms rather than crashing at import.
-try:
-    ACTIVE = load()
-except Exception as _e:  # pragma: no cover - diagnostic only
-    import sys
-    print(f"[migration_profile] WARNING: no profile loaded ({_e}); transforms disabled", file=sys.stderr)
-    ACTIVE = MigrationProfile({}, _DEFAULT_PROFILE_DIR)
+# A selected migration must load successfully; ordinary inspection needs none.
+ACTIVE = load() if os.environ.get("SPP_PROFILE") else MigrationProfile({}, _DEFAULT_PROFILE_DIR)

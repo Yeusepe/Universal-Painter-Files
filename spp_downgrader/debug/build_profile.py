@@ -24,63 +24,37 @@ Usage:
 """
 import h5py, struct, sys, json, os, glob, collections, argparse
 
-PRIM = {1:4,2:8,3:12,4:16,5:4,6:8,7:12,8:16,9:8,0x0A:1,0x0B:4,0x0C:8,0x0D:36,0x0E:64,0x0F:8,0x15:8,16:32,21:8}
-MAGIC = 0x1B7C2FDD
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "spp_extractor"))
+from lib.hbo_reserializer import HBOSerializer
+from automap import _canonical_order as canonical_order
 
+MAGIC = 0x1B7C2FDD
 members = collections.defaultdict(lambda: collections.defaultdict(collections.Counter))
 order_samples = collections.defaultdict(list)
 
 
-def parse(d):
-    p = [12]
-    def u8():
-        v = d[p[0]]; p[0] += 1; return v
-    def u16():
-        v = struct.unpack_from('<H', d, p[0])[0]; p[0] += 2; return v
-    def u32():
-        v = struct.unpack_from('<I', d, p[0])[0]; p[0] += 4; return v
-    def obj():
-        u8(); u32(); n = u32(); name = d[p[0]:p[0]+n].decode('utf-8', 'replace'); p[0] += n; fc = u16()
-        names = []
-        for _ in range(fc):
-            fl = u32(); fn = d[p[0]:p[0]+fl].decode('utf-8', 'replace'); p[0] += fl
-            tag = d[p[0]]
-            names.append(fn); members[name][fn][tag] += 1
-            val()
-        if names:
-            order_samples[name].append(tuple(names))
-    def val():
-        tag = u8()
-        if tag == 0x10:
-            l = u32(); p[0] += l
-        elif tag in (0x12, 0x14):
-            if d[p[0]] == 0xFF: p[0] += 1
-            else: obj()
-        elif tag in (0x13, 0x11):
-            u32(); c = u32()
-            for _ in range(c):
-                e = u8()
-                if e in (0x12, 0x14):
-                    if d[p[0]] == 0xFF: p[0] += 1
-                    else: obj()
-                elif e == 0x10:
-                    l = u32(); p[0] += l
-                else:
-                    p[0] += PRIM[e]
-        elif tag == 0x00:
-            pass
-        else:
-            p[0] += PRIM[tag]
-    assert u8() == 0x12
-    obj()
-
-
-def canonical_order(samples):
-    pos = collections.defaultdict(list)
-    for s in samples:
-        for i, n in enumerate(s):
-            pos[n].append(i)
-    return sorted(pos, key=lambda n: sorted(pos[n])[len(pos[n]) // 2])
+def parse(data):
+    root = HBOSerializer(data).parse_root_object()
+    observed = collections.defaultdict(lambda: collections.defaultdict(collections.Counter))
+    orders = collections.defaultdict(list)
+    pending = [root]
+    while pending:
+        name, fields = pending.pop()
+        if fields is None:
+            continue
+        orders[name].append(tuple(field[0] for field in fields))
+        for field, code, value in fields:
+            observed[name][field][code] += 1
+            if value[0] == "object":
+                pending.append(value[1])
+            elif value[0] == "array":
+                pending.extend(item[1] for item in value[1][1] if item[0] == "object")
+    # Merge only a completely parsed and collected sample.
+    for name, samples in orders.items():
+        target = members[name]
+        for field, counts in observed[name].items():
+            target[field].update(counts)
+        order_samples[name].extend(samples)
 
 
 def process(path, version_map):
@@ -99,9 +73,10 @@ def process(path, version_map):
             return
         if len(raw) >= 16 and struct.unpack('<I', raw[:4])[0] == MAGIC and struct.unpack('<I', raw[4:8])[0] == 0:
             dv = struct.unpack('<I', raw[8:12])[0]
-            version_map.setdefault(name, dv)  # first native file wins
             try:
-                parse(raw); n += 1
+                parse(raw)
+                version_map.setdefault(name, dv)  # first successful native file wins
+                n += 1
             except Exception:
                 pass
     f.visititems(vi); f.close(); return n

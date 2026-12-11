@@ -31,6 +31,5 @@
     "DataDecalHitPunctual.collisionMode",
     "DataDecalHitPunctual.occlusionCulling"
   ],
-  "schema_file": "v12.1_schema.json",
-  "defaults_file": "v12_defaults.json"
+  "schema_file": "v12.1_schema.json"
 }

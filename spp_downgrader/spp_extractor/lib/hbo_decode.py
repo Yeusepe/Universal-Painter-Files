@@ -17,7 +17,6 @@ Both normalize to the SAME tree so the auto-mapper can diff across the boundary:
 Primitive sizes are format-specific (see profiles/primitive_sizes.json). An unsized
 code raises UnknownPrimitive so the caller can inspect/register it (the v12.1 code-22 case).
 """
-import io
 import os
 import sys
 import json
@@ -66,68 +65,8 @@ def read_header(raw):
 # ----------------------------------------------------------------------------- inline
 
 def decode_inline(raw, dataset=None):
-    """Decode the inline (v8/v9/v10) tagged format into a UNode."""
-    d = raw
-    p = [12]
-
-    def u8():
-        v = d[p[0]]; p[0] += 1; return v
-
-    def u16():
-        v = struct.unpack_from("<H", d, p[0])[0]; p[0] += 2; return v
-
-    def u32():
-        v = struct.unpack_from("<I", d, p[0])[0]; p[0] += 4; return v
-
-    def name(ln):
-        s = d[p[0]:p[0] + ln].decode("utf-8", "replace"); p[0] += ln; return s
-
-    def obj():
-        u8(); u32()                      # tag byte (0x12/0x14) + end-offset (unused here)
-        nm = name(u32())
-        fc = u16()
-        fields = []
-        for _ in range(fc):
-            fn = name(u32())
-            fields.append((fn, val()))
-        return (nm, fields)
-
-    def prim(tag):
-        sz = INLINE_SIZES.get(tag)
-        if sz is None:
-            raise UnknownPrimitive(tag, dataset, p[0] - 1)
-        v = d[p[0]:p[0] + sz]; p[0] += sz
-        return ("primitive", tag, v)
-
-    def val():
-        tag = u8()
-        if tag == 0x10:
-            ln = u32(); v = d[p[0]:p[0] + ln]; p[0] += ln; return ("string", v)
-        if tag in (0x12, 0x14):
-            if d[p[0]] == 0xFF:
-                p[0] += 1; return ("object", None)
-            return ("object", obj())
-        if tag in (0x13, 0x11):
-            u32(); c = u32(); els = []
-            for _ in range(c):
-                e = u8()
-                if e in (0x12, 0x14):
-                    if d[p[0]] == 0xFF:
-                        p[0] += 1; els.append(("object", None))
-                    else:
-                        els.append(("object", obj()))
-                elif e == 0x10:
-                    ln = u32(); els.append(("string", d[p[0]:p[0] + ln])); p[0] += ln
-                else:
-                    els.append(prim(e))
-            return ("array", els)
-        if tag == 0x00:
-            return ("null",)
-        return prim(tag)
-
-    if u8() != 0x12:
-        raise ValueError("inline stream does not start with a root object (0x12)")
-    return obj()
+    """Decode inline fields through the same native reader used by migration."""
+    return decode_registry(raw, dataset)
 
 
 # --------------------------------------------------------------------------- registry
@@ -149,6 +88,8 @@ def _norm_reg_value(v):
     if kind == "string":
         return ("string", v[1])
     if kind == "primitive":
+        if v[1] == 0:
+            return ("null",)
         return ("primitive", v[1], v[2])
     return v
 
@@ -157,12 +98,8 @@ def decode_registry(raw, dataset=None):
     """Decode the registry (v11/v12) format into a UNode, via HBOSerializer."""
     from lib.hbo_reserializer import HBOSerializer
     s = HBOSerializer(raw)
-    src = io.BytesIO(s.data[12:])
     try:
-        s._read_u32(src)                   # root tag (0x12/0x13)
-        type_count = s._read_u32(src)
-        registry = s._parse_v11_registry_table(src, type_count) or []
-        nm, fields = s._parse_v11_object(src, registry, [], 0)
+        nm, fields = s.parse_root_object()
     except ValueError as e:
         msg = str(e)
         if "Unhandled v11 type code" in msg:

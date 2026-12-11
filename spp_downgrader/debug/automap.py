@@ -29,6 +29,7 @@ import re
 import json
 import glob
 import argparse
+from graphlib import TopologicalSorter, CycleError
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "spp_extractor"))
 
@@ -103,76 +104,48 @@ def print_corpus(labels):
 # --------------------------------------------------------------- schema / versions
 
 def _canonical_order(samples):
-    import collections
-    pos = collections.defaultdict(list)
-    for s in samples:
-        for i, n in enumerate(s):
-            pos[n].append(i)
-    return sorted(pos, key=lambda n: sorted(pos[n])[len(pos[n]) // 2])
-
-
-def _ser_val(v, depth=0):
-    """Serialize a canonical Value to a JSON-safe form (for stored defaults)."""
-    if depth > D.MAX_DEPTH:
-        return ["null"]
-    k = v[0]
-    if k == "primitive":
-        return ["p", v[1], v[2].hex()]
-    if k == "string":
-        return ["s", v[1].hex()]
-    if k == "object":
-        if v[1] is None:
-            return ["o", None]
-        nm, fields = v[1]
-        return ["o", nm, [[fn, _ser_val(fv, depth + 1)] for fn, fv in fields]]
-    if k == "array":
-        return ["a", [_ser_val(e, depth + 1) for e in v[1]]]
-    return ["null"]
+    order = TopologicalSorter()
+    for fields in samples:
+        for index, name in enumerate(fields):
+            order.add(name, *fields[index - 1:index])
+    try:
+        return list(order.static_order())
+    except CycleError as exc:
+        raise ValueError("observed field orders contradict each other") from exc
 
 
 def derive_schema(node):
-    """From a decoded target tree, return (schema, defaults):
-      schema   = type -> [ordered members]
-      defaults = type -> {member: <serialized representative value>}
-    Defaults let the engine SYNTHESIZE a required member the source lacks (older
-    readers error on a missing member, e.g. DataChannel.userIsColorManaged, or whole
-    object members like DataPostEffectsParameters.colorCorrection). Scalars take the
-    most-common value; objects/arrays take the first representative seen."""
-    import collections
-    samples = collections.defaultdict(list)
-    scalar = collections.defaultdict(collections.Counter)
-    subtree = {}
+    """Collect observed target member order, without inventing migration defaults."""
+    samples = {}
 
     def walk(n, depth=0):
-        if n is None or depth > D.MAX_DEPTH:
+        if n is None:
             return
-        t, fields = n
-        if fields:
-            samples[t].append(tuple(fn for fn, _ in fields))
-        for fn, val in fields:
-            if val[0] in ("primitive", "string"):
-                scalar[(t, fn)][tuple(_flat(_ser_val(val)))] += 1
-            else:
-                subtree.setdefault((t, fn), _ser_val(val))
-            if val[0] == "object" and val[1]:
-                walk(val[1], depth + 1)
-            elif val[0] == "array":
-                for e in val[1]:
-                    if e[0] == "object" and e[1]:
-                        walk(e[1], depth + 1)
+        if depth > D.MAX_DEPTH:
+            raise ValueError("Schema observation exceeds maximum depth")
+        name, fields = n
+        if fields is None:
+            return
+        samples.setdefault(name, []).append(tuple(fn for fn, _ in fields))
+        for _, value in fields:
+            if value[0] == "object":
+                walk(value[1], depth + 1)
+            elif value[0] == "array":
+                for item in value[1]:
+                    if item[0] == "object":
+                        walk(item[1], depth + 1)
     walk(node)
-    schema = {t: _canonical_order(s) for t, s in sorted(samples.items())}
-    defaults = {}
-    for (t, m), cnt in scalar.items():
-        defaults.setdefault(t, {})[m] = list(cnt.most_common(1)[0][0])
-    for (t, m), sv in subtree.items():
-        defaults.setdefault(t, {}).setdefault(m, sv)
-    return schema, defaults
+    return {name: _canonical_order(orders) for name, orders in samples.items()}
 
 
-def _flat(x):
-    """Hashable form of a serialized scalar (['p',code,hex] / ['s',hex])."""
-    return tuple(x)
+def _merge_schema(schema, observed):
+    merged = {}
+    for name, fields in observed.items():
+        try:
+            merged[name] = _canonical_order((schema.get(name, ()), fields))
+        except ValueError as exc:
+            raise ValueError(f"Conflicting observed member order for {name}: {exc}") from exc
+    schema.update(merged)
 
 
 def derive_dataset_renames(src_names, tgt_names):
@@ -197,25 +170,25 @@ def map_pair(src_spp, tgt_spp, from_v, to_v, args, today):
     tstreams = {n: (r, h) for n, r, h in H.iter_hbo_streams(tgt_spp)}
 
     # schema + versions from target (decode target streams once)
-    schema, version_map, tgt_format = {}, {}, "inline"
+    schema, version_map, tgt_format, target_nodes = {}, {}, "inline", {}
     for name, (raw, hdr) in tstreams.items():
         version_map[name] = hdr[2]
         try:
             node, fmt, _ = H.decode(raw, name)
             tgt_format = fmt
-            for t, members in derive_schema(node)[0].items():
-                if t not in schema:          # first occurrence wins (target ordering)
-                    schema[t] = members
+            observed = derive_schema(node)
         except Exception as e:
-            print(f"  ! target decode failed {name}: {e}", file=sys.stderr)
+            raise ValueError(f"Cannot infer destructive rules from an undecoded target stream {name}: {e}") from e
+        _merge_schema(schema, observed)
+        target_nodes[name] = node
     tgt_types = set(schema)
 
     # diff every shared dataset
     diffs, src_format, decode_fails = [], "registry", []
-    for name in sorted(set(sstreams) & set(tstreams)):
+    for name in sorted(set(sstreams) & set(target_nodes)):
         try:
             snode, src_format, _ = H.decode(sstreams[name], name)
-            tnode = H.decode(tstreams[name][0], name)[0]
+            tnode = target_nodes[name]
         except H.UnknownPrimitive as e:
             decode_fails.append(f"{name}: unknown primitive {e.code} (register with --register-primitive {e.code}=SIZE)")
             continue
@@ -242,12 +215,11 @@ def map_pair(src_spp, tgt_spp, from_v, to_v, args, today):
         "field_value_transform": {},
         "baking_tweak_rename": {}, "baking_baker_id_rename": {},
         "schema_file": f"v{to_v}_schema.json",
-        "defaults_file": f"v{to_v}_defaults.json",
     }
     todos, asked, applied = [], 0, 0
     seen = set()
     for d in diffs:
-        key = (d["action"], d.get("src_type"), d.get("field_name"), d.get("tgt_type"), str(d.get("mapping")))
+        key = DS.signature(d)
         if key in seen:
             continue
         seen.add(key)
@@ -259,43 +231,26 @@ def map_pair(src_spp, tgt_spp, from_v, to_v, args, today):
 
     summary = {"pair": f"v{from_v}->v{to_v}", "applied": applied, "asked": asked,
                "todos": len(todos), "decode_fails": decode_fails}
-    return prof, store, todos, summary
+    return prof, store, todos, summary, schema
 
 
 def _apply(d, prof, store, args, today, todos):
     """Route one classified diff into the profile per confidence + learned decisions."""
-    act = d["action"]
-
-    # HIGH auto-applied, no questions
-    if act == "type_rename":
-        prof["type_rename"][d["src_type"]] = d["tgt_type"]; return "applied"
-    if act == "blacklist_type":
-        if d["src_type"] not in prof["blacklist"]:
-            prof["blacklist"].append(d["src_type"]); return "applied"
-        return None
-    if act == "field_retype":
-        prof["field_retype"][f"{d['src_type']}.{d['field_name']}"] = d["to_code"]; return "applied"
-    if act == "field_rekind":
-        prof["field_rekind"][f"{d['src_type']}.{d['field_name']}"] = d["to_kind"]; return "applied"
-    if act == "field_value_transform":
-        prof["field_value_transform"][f"{d['src_type']}.{d['field_name']}"] = {"op": d["op"], "code": d["to_code"]}; return "applied"
-    if act == "noop_projection":
-        return None  # schema projection already drops it
-
-    # MEDIUM / LOW: a real (human) decision wins; else infer.
+    # An explicit decision wins, including when the current inference is HIGH.
     stored = DS.resolve(store, d)
     if stored is not None and stored["action"] not in ("todo", "skip", "keep"):
         return _commit(d, prof, stored["action"], stored.get("value"))
     if stored is not None and stored["action"] in ("skip", "keep"):
         return None                       # user previously declined this one
 
+    if d["action"] == "noop_projection":
+        return None  # schema projection already drops it
+
     inferred = _infer(d)
+    if d["confidence"] == "HIGH" and inferred:
+        return _commit(d, prof, *inferred)
     if args.non_interactive:
-        # apply the best guess so the profile is usable, and flag it for review;
-        # do NOT persist (an unconfirmed guess must not silence a later interactive run)
         todos.append(_todo_text(d, inferred))
-        if inferred:
-            _commit(d, prof, *inferred)
         return None
 
     choice = _prompt(d, inferred)
@@ -309,6 +264,16 @@ def _apply(d, prof, store, args, today, todos):
 def _infer(d):
     """Best-guess (action, value) for a MEDIUM/LOW diff, or None."""
     act = d["action"]
+    if act == "type_rename":
+        return ("rename", d["tgt_type"])
+    if act == "blacklist_type":
+        return ("drop", d["src_type"])
+    if act == "field_retype":
+        return (act, d["to_code"])
+    if act == "field_rekind":
+        return (act, d["to_kind"])
+    if act == "field_value_transform":
+        return (act, {"op": d["op"], "code": d["to_code"]})
     if act == "field_rename":
         return ("field_rename", {"type": d["src_type"], "from": d["field_name"], "to": d["tgt_field"]})
     if act == "blacklist_field":
@@ -332,6 +297,8 @@ def _commit(d, prof, action, value):
         prof["baking_tweak_rename"].update(value)
     elif action == "rename" and value:           # generic type rename from a stored decision
         prof["type_rename"][d["src_type"]] = value
+    elif action in ("field_retype", "field_rekind", "field_value_transform") and value is not None:
+        prof[action][f"{d['src_type']}.{d['field_name']}"] = value
     else:
         return None
     return "applied"
@@ -363,17 +330,17 @@ def _prompt(d, inferred):
 
 # --------------------------------------------------------------- output
 
-def write_outputs(prof, store, from_v, to_v, defaults, schema, args):
+def write_outputs(prof, store, from_v, to_v, schema, args):
     prof_dir = args.out_profiles or DEF_PROFILES
     schema_dir = args.out_schema or DEF_SCHEMA
-    os.makedirs(prof_dir, exist_ok=True)
-    os.makedirs(schema_dir, exist_ok=True)
+    if not args.dry_run:
+        os.makedirs(prof_dir, exist_ok=True)
+        os.makedirs(schema_dir, exist_ok=True)
     prof_path = os.path.join(prof_dir, f"v{from_v}_to_v{to_v}.json")
     schema_path = os.path.join(schema_dir, f"v{to_v}_schema.json")
-    defaults_path = os.path.join(schema_dir, f"v{to_v}_defaults.json")
 
     wrote = []
-    for path, data in [(schema_path, schema), (defaults_path, defaults), (prof_path, prof)]:
+    for path, data in [(schema_path, schema), (prof_path, prof)]:
         if os.path.exists(path) and not args.overwrite:
             print(f"  = exists, not overwriting (use --overwrite): {path}", file=sys.stderr)
             continue
@@ -401,19 +368,8 @@ def run_pair(src, tgt, args, today):
             "share a profile; compare the newest patch with an older major/minor reference."
         )
     print(f"\n=== mapping v{fv} (src {os.path.basename(src)}) -> v{tv} (tgt {os.path.basename(tgt)}) ===")
-    prof, store, todos, summary = map_pair(src, tgt, fv, tv, args, today)
-    # recompute target schema + per-member defaults for writing
-    schema, defaults = {}, {}
-    for name, (raw, hdr) in {n: (r, h) for n, r, h in H.iter_hbo_streams(tgt)}.items():
-        try:
-            sc, df = derive_schema(H.decode(raw, name)[0])
-            for t, m in sc.items():
-                schema.setdefault(t, m)
-            for t, dd in df.items():
-                defaults.setdefault(t, {}).update({k: v for k, v in dd.items() if k not in defaults.get(t, {})})
-        except Exception:
-            pass
-    wrote = write_outputs(prof, store, fv, tv, defaults, schema, args)
+    prof, store, todos, summary, schema = map_pair(src, tgt, fv, tv, args, today)
+    wrote = write_outputs(prof, store, fv, tv, schema, args)
     print(f"  applied={summary['applied']} asked={summary['asked']} todos={summary['todos']} "
           f"decode_fails={len(summary['decode_fails'])} wrote={len(wrote)}")
     for t in todos:
@@ -450,22 +406,22 @@ def cmd_verify(corpus, args):
         nat = {n: (r, h) for n, r, h in H.iter_hbo_streams(lo_f)}
         src = {n: r for n, r, h in H.iter_hbo_streams(hi_f)}
         foreign, extra, missing, decfail, dvmism = set(), [], [], [], []
+        compared = 0
         for sname, raw in src.items():
             tname = prof.dataset_renames.get(sname, sname)
             if tname not in nat:
                 continue
-            tdv = prof.data_version_map.get(tname)   # may be 0 -> don't fall through
-            if tdv is None:
-                tdv = prof.target_max_data_version or None
-            out = R.HBOSerializer(raw).prune_and_reserialize(list(prof.blacklist), tdv)
-            if not out:
-                decfail.append(f"{sname}: produced nothing"); continue
             try:
+                tdv = prof.data_version_for(sname, H.read_header(raw)[2])
+                out = R.HBOSerializer(raw).prune_and_reserialize(list(prof.blacklist), tdv, dataset_path=sname)
+                if not out:
+                    decfail.append(f"{sname}: produced nothing"); continue
                 btree, _, bdv = H.decode(out, sname)
+                nt = D.collect(H.decode(nat[tname][0])[0])[0]
             except Exception as e:
                 decfail.append(f"{sname}: {e}"); continue
+            compared += 1
             bt = D.collect(btree)[0]
-            nt = D.collect(H.decode(nat[tname][0])[0])[0]
             foreign |= set(bt) - set(nt)
             for ty in set(bt) & set(nt):
                 for f in sorted(bt[ty] - nt[ty]):
@@ -474,10 +430,12 @@ def cmd_verify(corpus, args):
                     missing.append(f"{tname}:{ty}.{f}")
             if bdv != nat[tname][1][2]:
                 dvmism.append(f"{tname}: built={bdv} native={nat[tname][1][2]}")
-        ok = not (foreign or extra or missing or decfail or dvmism)
+        ok = compared > 0 and not (foreign or extra or missing or decfail or dvmism)
         allpass = allpass and ok
         print(f"\n{'PASS' if ok else 'FAIL'}  {pname} "
-              f"({os.path.basename(hi_f)} -> {os.path.basename(lo_f)})")
+              f"({os.path.basename(hi_f)} -> {os.path.basename(lo_f)}), compared_streams={compared}")
+        if compared == 0:
+            print("   no comparable streams: no conversion evidence")
         if foreign:
             print("   foreign types:", sorted(foreign))
         if missing:
@@ -530,9 +488,14 @@ def main():
     if a.register_primitive:
         code, size = a.register_primitive.split("=")
         path = os.path.join(DEF_PROFILES, "primitive_sizes.json")
-        data = json.load(open(path))
+        with open(path, encoding="utf-8") as source:
+            data = json.load(source)
         data.setdefault("registry", {})[code.strip()] = int(size)
-        json.dump(data, open(path, "w"), indent=2)
+        if a.dry_run:
+            print(f"(dry-run) would register registry primitive {code}={size} in {path}")
+            return
+        with open(path, "w", encoding="utf-8") as output:
+            json.dump(data, output, indent=2)
         print(f"registered registry primitive {code}={size} in {path}")
         return
 

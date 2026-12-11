@@ -13,7 +13,6 @@ from ._raster_plan import (
     S_CONTENT_ACTION,
     S_GROUP,
     S_MASK_STACK,
-    S_EFFECT_OVERLAY,
     S_FULL_STACK_CHANNEL,
     S_SOURCE,
     S_LAYER,
@@ -289,8 +288,16 @@ def _channel_mask_lookup(root):
             channels = _object_array_from_field(stack, "channels")
             for ci, channel in enumerate(channels):
                 type_field = _field(channel[1], "type")
-                channel_type = _primitive_int(type_field[2]) if type_field else None
-                mask = _mask_for_channel_type(channel_type)
+                value = type_field[2] if type_field else None
+                channel_type = _primitive_int(value)
+                mask = None
+                if value and value[0] == "primitive":
+                    if value[1] == 9:
+                        mask = _mask_for_channel_type(channel_type)
+                    elif (value[1] == 21 and channel_type is not None
+                          and 0 < channel_type < 1 << 64
+                          and channel_type & (channel_type - 1) == 0):
+                        mask = channel_type
                 if mask is not None:
                     out[(mi, si, ci)] = mask
     return out
@@ -581,7 +588,6 @@ def _replacement_maps(root, replacements, dataset, target, requests=None):
     source_entries = {}
     action_entries = {}
     layer_entries = {}
-    effect_overlay_entries = {}
     full_stack_entries = {}
     for req in requests:
         entries = replacements.get(req.get("id")) or []
@@ -599,20 +605,8 @@ def _replacement_maps(root, replacements, dataset, target, requests=None):
             uid = layer_uid if layer_uid is not None else object_uid
             if uid is not None:
                 layer_entries[int(uid)] = entries
-        elif scope == S_EFFECT_OVERLAY and entries:
-            decorated = []
-            for entry in entries:
-                item = dict(entry)
-                item["_fallback_label"] = req.get("label")
-                item["_fallback_request_id"] = req.get("id")
-                item["_fallback_layer_uid"] = req.get("layer_uid")
-                if item.get("material_index") is None:
-                    item["material_index"] = req.get("material_index")
-                if item.get("stack_index") is None:
-                    item["stack_index"] = req.get("stack_index")
-                decorated.append(item)
-            if req.get("layer_uid") is not None:
-                effect_overlay_entries[int(req["layer_uid"])] = decorated
+        elif scope == "effect_overlay" and entries:
+            raise ValueError("Effect-overlay captures already contain the mask; generate a full-stack capture plan")
         elif scope == S_FULL_STACK_CHANNEL and entries:
             decorated = []
             for entry in entries:
@@ -632,7 +626,6 @@ def _replacement_maps(root, replacements, dataset, target, requests=None):
         source_entries,
         action_entries,
         layer_entries,
-        effect_overlay_entries,
         full_stack_entries,
     )
 
@@ -643,12 +636,10 @@ def _empty_stats():
         "sources_replaced": 0,
         "content_actions_replaced": 0,
         "layers_replaced": 0,
-        "effect_overlays_replaced": 0,
         "full_stacks_replaced": 0,
         "source_replacements_skipped": 0,
         "content_actions_skipped": 0,
         "layers_skipped": 0,
-        "effect_overlays_skipped": 0,
         "full_stacks_skipped": 0,
         "channel_assets_skipped": 0,
     }
@@ -673,7 +664,6 @@ def _apply_raster_replacements(root, replacements, *, dataset=None, target=None,
         source_entries,
         action_entries,
         layer_entries,
-        effect_overlay_entries,
         full_stack_entries,
     ) = _replacement_maps(
         root,
@@ -684,7 +674,7 @@ def _apply_raster_replacements(root, replacements, *, dataset=None, target=None,
     )
     if not (
         mask_entries or source_entries or action_entries or layer_entries
-        or effect_overlay_entries or full_stack_entries
+        or full_stack_entries
     ):
         return root, stats
 
@@ -746,25 +736,6 @@ def _apply_raster_replacements(root, replacements, *, dataset=None, target=None,
             child = elem[1]
             uid = _uid_of(child)
             if child[0] in ("DataLayerColor", "DataLayerGroup"):
-                effect_entries = effect_overlay_entries.get(uid) or []
-                if effect_entries and child[0] == "DataLayerGroup":
-                    effect_content = [
-                        entry for entry in effect_entries if entry.get("kind") != "mask"
-                    ]
-                    effect_masks = [
-                        entry for entry in effect_entries if entry.get("kind") == "mask"
-                    ]
-                    wrapper, skipped = _tile_wrapper(
-                        child, effect_content, effect_masks, channel_lookup, uid_gen
-                    )
-                    stats["channel_assets_skipped"] += skipped
-                    if wrapper:
-                        new_elems.append(("object", wrapper))
-                        stats["effect_overlays_replaced"] += 1
-                        changed = True
-                        continue
-                    stats["effect_overlays_skipped"] += 1
-
                 captured_mask_entries = mask_entries.get(uid) or []
                 tile_masks = [entry for entry in captured_mask_entries if entry.get("kind") == "mask"]
                 captured_content = layer_entries.get(uid) or [

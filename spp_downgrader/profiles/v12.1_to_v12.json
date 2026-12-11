@@ -45,6 +45,5 @@
   },
   "baking_tweak_rename": {},
   "baking_baker_id_rename": {},
-  "schema_file": "v12_schema.json",
-  "defaults_file": "v12_defaults.json"
+  "schema_file": "v12_schema.json"
 }

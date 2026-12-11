@@ -8,23 +8,6 @@ class InlineWriterMixin:
             raise ValueError("Max recursion depth exceeded")
         if type_name is None:
             type_name = ""
-        uid = self._extract_uid((type_name, fields)) if fields is not None else None
-        if uid in ((25, 0), 25, (27, 0), 27, (125, 0), 125, (127, 0), 127):
-            new_fields = []
-            for name, tcode, value in fields:
-                if name == "maskActions":
-                    new_fields.append((name, tcode, ("object_null", b"")))
-                else:
-                    new_fields.append((name, tcode, value))
-            fields = new_fields
-        if uid in ((137, 0), 137, (200, 0), 200, (152, 0), 152):
-            new_fields = []
-            for name, tcode, value in fields:
-                if name == "uvGrid":
-                    new_fields.append((name, tcode, ("object_null", b"")))
-                else:
-                    new_fields.append((name, tcode, value))
-            fields = new_fields
         order = self._v10_field_order(type_name)
         if order:
             fields = sorted(
@@ -150,8 +133,6 @@ class InlineWriterMixin:
         if type_code == self.CODE_STRING: return 0x10
         if type_code == self.CODE_ARRAY: return 0x13 # or 0x11
         if type_code == self.CODE_NULL: return 0x00
-        name = self.code_to_name.get(type_code)
-        if name and self.type_map.get(name): return 0x12 # Object
         return type_code # Primitives
 
     def _write_override_value(self, dst, type_code, value):

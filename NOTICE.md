@@ -1,5 +1,14 @@
 # Notices
 
+## Bundled open-source dependency
+
+The plugin includes unchanged version-handling modules from PyPA's
+[packaging 23.2](https://pypi.org/project/packaging/23.2/), distributed under
+BSD-2-Clause or Apache-2.0. Its attribution and both license texts are retained
+in [the bundled library](universal_spp_plugin/lib/_vendor/packaging/LICENSE).
+These licensed library files are separate from the independently written
+Painter interoperability code described below.
+
 ## Unofficial project
 
 Universal SPP is an unofficial interoperability project. It is not affiliated

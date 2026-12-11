@@ -2,6 +2,6 @@
 Library modules for SPSM conversion tools.
 """
 
-from . import config_manager, hbo_parser
+from . import hbo_parser
 
-__all__ = ['config_manager', 'hbo_parser']
+__all__ = ['hbo_parser']

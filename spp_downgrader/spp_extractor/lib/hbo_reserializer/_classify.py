@@ -6,17 +6,17 @@ dropping what the target can't read, decide *which* unsupported nodes carry appe
 and should be baked (into a fill/mask bitmap) versus which are pure metadata/post-FX
 that can only be removed.
 
-Pure + data-driven. The oracle is the target's schema + binary member set + profile
-blacklist -- all already computed by runtime/migration_profile. Nothing here needs
+Pure + data-driven. Classification uses the target's schema and profile blacklist,
+already loaded by runtime/migration_profile. Nothing here needs
 Painter, so it is unit-testable headless. Construct a Classifier explicitly (tests) or
 via `from_runtime()` (the live engine, which binds these from the active profile).
 
 Key distinction learned from the profiles: the per-step `blacklist` is dominated by
 document post-FX (bloom/colorGrading/DOF/...) and baking/metadata settings -- those are
 NOT per-layer and can only be removed. The per-*layer* features a downgrade breaks (new
-mask generators, new content filters, new sources) surface instead as node TYPES absent
-from the target's member set. So appearance-bearing == layer-stack node types, and the
-blacklist stays the "removed" bucket.
+mask generators, new content filters, new sources) require explicit feature rules.
+Unknown types are retained unless the caller requests conservative raster planning;
+absence from a binary's strings is not evidence that a type is unsupported.
 """
 
 # --- verdict actions -------------------------------------------------------
@@ -70,23 +70,17 @@ class Classifier:
 
     Args:
         schema:         {type_name: [members]} the target defines (runtime.V10_SCHEMA).
-        target_members: frozenset of every identifier in the target binary, or None to
-                        disable the member filter (exact rebuild / no install found).
         blacklist:      profile blacklist (types/members the target cannot read).
-        defaults:       {type: {member: serialized_default}} (runtime.SCHEMA_DEFAULTS),
-                        used to decide if dropping an unsupported member changes appearance.
         type_rename:    {old: new} -- a renamed type IS supported (via transform).
         blend_max:      highest blendingMode enum the target supports, or None to skip
                         blend-mode classification.
     """
 
-    def __init__(self, *, schema=None, target_members=None, blacklist=(),
-                 defaults=None, type_rename=None, blend_max=None,
+    def __init__(self, *, schema=None, blacklist=(),
+                 type_rename=None, blend_max=None,
                  unknown_appearance_unsupported=False):
         self.schema = schema or {}
-        self.target_members = target_members
         self.blacklist = set(blacklist or ())
-        self.defaults = defaults or {}
         self.type_rename = type_rename or {}
         self.blend_max = blend_max
         self.unknown_appearance_unsupported = bool(unknown_appearance_unsupported)
@@ -97,9 +91,7 @@ class Classifier:
         from . import runtime
         return cls(
             schema=runtime.V10_SCHEMA or {},
-            target_members=runtime.TARGET_MEMBERS,
             blacklist=(runtime.PROFILE.blacklist if runtime.PROFILE else ()),
-            defaults=runtime.SCHEMA_DEFAULTS or {},
             type_rename=runtime.TYPE_RENAME or {},
             blend_max=blend_max,
         )
@@ -107,31 +99,24 @@ class Classifier:
     # -- support test -------------------------------------------------------
     def type_supported(self, name):
         """Is `name` representable in the target? Renamed -> yes (transform handles it);
-        blacklisted -> no; in schema -> yes; else fall back to the binary member set."""
+        blacklisted -> no; otherwise preserve unknown types by default."""
         if name in self.type_rename:
             return True
         if name in self.blacklist:
             return False
         if name in self.schema:
             return True
-        if self.target_members is None:
-            if self.unknown_appearance_unsupported and is_appearance_type(name):
-                return False
-            return True  # member filter disabled: don't guess "unsupported"
-        return name in self.target_members
+        return not (self.unknown_appearance_unsupported and is_appearance_type(name))
 
     def member_supported(self, type_name, member):
-        """Is `member` valid on `type_name` in the target? Prefer the curated schema;
-        fall back to the binary member set for types the schema doesn't cover."""
+        """Use explicit rules; preserve members of types not covered by the schema."""
         qualified = f"{type_name}.{member}"
         if member in self.blacklist or qualified in self.blacklist:
             return False
         sch = self.schema.get(type_name)
         if sch is not None:
             return member in sch
-        if self.target_members is None:
-            return True
-        return member in self.target_members
+        return True
 
     # -- node classification ------------------------------------------------
     def classify(self, node, substack=None):

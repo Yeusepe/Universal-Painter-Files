@@ -15,6 +15,7 @@ import time
 import tempfile
 import traceback
 import contextlib
+from functools import partial
 import importlib
 import uuid
 import zipfile
@@ -34,6 +35,8 @@ except ImportError:
     _QAction = QtWidgets.QAction
 
 _HOT_RELOAD = "_menu" in globals()
+if _HOT_RELOAD and "_stop_update_requests" in globals():
+    _stop_update_requests()
 
 from .lib import runner, version, dialogs, progress, updater, legacy_uv_export
 
@@ -47,6 +50,8 @@ _file_action = None
 _handled_launch = False   # open the launch-arg .uspp once per session, not on every reload
 _operation_active = False
 _update_check_running = False
+_cancel_update_request = None
+_pending_update = None
 _CACHE = os.path.join(tempfile.gettempdir(), "USPPCache")
 _TEMP_OPEN_MARK_CONTEXT = "UniversalSPP"
 _FILENAME_SAFE_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
@@ -77,6 +82,8 @@ def _busy_operation():
         yield
     finally:
         _operation_active = previous
+        if not previous and _pending_update is not None:
+            QtCore.QTimer.singleShot(0, _deliver_update_result)
 
 
 def _prune_cache(max_age_days=7):
@@ -228,11 +235,18 @@ def _copy_to_open_destination(temp_spp, source, opened_from, target):
     out = _choose_opened_spp_path(source, opened_from, target)
     if not out:
         return None
+    temporary = None
     try:
-        shutil.copy2(temp_spp, out)
+        fd, temporary = tempfile.mkstemp(prefix=".uspp-", suffix=".spp", dir=os.path.dirname(os.path.abspath(out)))
+        os.close(fd)
+        shutil.copy2(temp_spp, temporary)
+        os.replace(temporary, out)
     except Exception as e:
         dialogs.error(f"Could not save the converted project.\n{e}")
         return None
+    finally:
+        if temporary and os.path.exists(temporary):
+            os.unlink(temporary)
     return out
 
 
@@ -307,34 +321,32 @@ def _capture_raster_js(plan_path, manifest_path, raster_settings):
             "content_bit_depth": raster_settings["raster_content_bit_depth"],
             "padding": raster_settings["raster_padding"],
         }, f)
-    _raster_js_call(
-        "prepareCapture({}, {});".format(
-            json.dumps(_js_path(plan_path)), json.dumps(_js_path(preparation_path))
-        )
-    )
     try:
+        _raster_js_call(
+            "prepareCapture({}, {});".format(
+                json.dumps(_js_path(plan_path)), json.dumps(_js_path(preparation_path))
+            )
+        )
         _wait_for_painter_evaluation(
             timeout_ms=raster_settings["raster_evaluation_timeout_seconds"] * 1000
         )
-        executable = version.running_binary()
-        if not executable:
-            raise RuntimeError("Could not locate the running Painter executable for raster capture.")
-        with legacy_uv_export.temporary_guard_bypass(executable):
-            result = _raster_js_call(
-                "capture({}, {}, {}, {});".format(
-                    json.dumps(_js_path(plan_path)),
-                    json.dumps(_js_path(manifest_path)),
-                    json.dumps(_js_path(preparation_path)),
-                    json.dumps(_js_path(options_path)),
-                )
+        result = _raster_js_call(
+            "capture({}, {}, {}, {});".format(
+                json.dumps(_js_path(plan_path)),
+                json.dumps(_js_path(manifest_path)),
+                json.dumps(_js_path(preparation_path)),
+                json.dumps(_js_path(options_path)),
             )
+        )
     except Exception:
         try:
             _raster_js_call(
                 "cleanupCapture({});".format(json.dumps(_js_path(preparation_path)))
             )
         except Exception as cleanup_error:
-            _log(f"temporary raster channel cleanup failed: {cleanup_error}")
+            raise RuntimeError(
+                f"Temporary raster channel cleanup failed; recovery record retained at {preparation_path}: {cleanup_error}"
+            ) from cleanup_error
         raise
     legacy_uv_export.expand_manifest_uv_tiles(manifest_path)
     return result
@@ -381,7 +393,15 @@ def _raster_capture_for_pack(spp, settings=None):
     try:
         _run_capture_with_dialog(plan_path, manifest_path, settings)
     except Exception:
-        if not keep_failed:
+        try:
+            pending_cleanup = bool(_load_json_file(os.path.join(capture_dir, "preparation.json"))["added_materials"])
+        except FileNotFoundError:
+            pending_cleanup = False
+        except Exception:
+            pending_cleanup = True
+        if pending_cleanup:
+            _log(f"Temporary channel recovery record kept at {capture_dir}")
+        elif not keep_failed:
             shutil.rmtree(capture_dir, ignore_errors=True)
         raise
     manifest = _load_json_file(manifest_path)
@@ -487,6 +507,10 @@ def _open_path(src):
                 dialogs.error(f"Could not inspect the project.\n{err}")
                 return
 
+            if plan.get("migration_errors"):
+                details = "\n".join(f"{item['dataset']}: {item['message']}" for item in plan["migration_errors"])
+                dialogs.error(f"This migration has unresolved source-to-target values.\n{details}")
+                return
             if not plan.get("supported"):
                 dialogs.error(
                     f"This project was saved in v{plan.get('source_revision') or plan.get('source_version')} and cannot be "
@@ -513,24 +537,14 @@ def _open_path(src):
             out = _copy_to_open_destination(temp_out, source_for_name, src, target)
             if not out:
                 return
-            # Don't pre-check is_open() (some builds report the empty/home state as open).
-            # Just open; if a project is genuinely loaded, Painter refuses -> close & retry.
-            try:
-                sp_project.open(out)
-            except Exception:
-                try:
-                    dirty = sp_project.needs_saving()
-                except Exception:
-                    dirty = False
+            if sp_project.is_open():
+                dirty = sp_project.needs_saving()
                 if dirty and not dialogs.confirm(
                     "Close the current project and open the Universal file?\n"
                     "Unsaved changes in the current project will be lost."):
                     return
-                try:
-                    sp_project.close()
-                except Exception:
-                    pass
-                sp_project.open(out)
+                sp_project.close()
+            sp_project.open(out)
             _mark_opened_copy_dirty_soon(source_for_name, target)
             _log(f"opened {uspp} as v{target}")
         except Exception as e:
@@ -547,9 +561,7 @@ def on_save():
             if not sp_project.is_open():
                 dialogs.error("Open a project first.")
                 return
-            # We pack from the .spp on disk, so the only hard requirement is that the
-            # project has been saved to a file. needs_saving() is NOT a blocker (Painter
-            # often reports it True for trivial view state); we just best-effort flush.
+            # The graph and captured pixels must describe the same saved project.
             try:
                 spp = sp_project.file_path()
             except Exception:
@@ -561,7 +573,8 @@ def on_save():
                 if sp_project.needs_saving():
                     sp_project.save()
             except Exception as e:
-                _log(f"save flush skipped: {e}")
+                dialogs.error(f"Could not save the current project before export.\n{e}")
+                return
             out = dialogs.save_uspp(os.path.splitext(spp)[0] + ".uspp")
             if not out:
                 return
@@ -591,6 +604,101 @@ def on_save():
             dialogs.error(f"Unexpected error saving Universal project:\n{e}")
 
 
+def _stop_update_requests():
+    global _cancel_update_request, _pending_update, _update_check_running
+    _pending_update = None
+    cancel, _cancel_update_request = _cancel_update_request, None
+    if cancel is not None:
+        cancel()
+    _update_check_running = False
+
+
+def _deliver_update_result():
+    global _pending_update
+    if not _operation_active and _pending_update is not None:
+        deliver, _pending_update = _pending_update, None
+        deliver()
+
+
+def _update_get(url, done, *, timeout_ms, output=None, progress=None, cleanup=None):
+    global _cancel_update_request
+    QtNetwork = importlib.import_module(f"PySide{_PYSIDE}.QtNetwork")
+    manager = QtNetwork.QNetworkAccessManager(QtWidgets.QApplication.instance())
+    manager.setRedirectPolicy(QtNetwork.QNetworkRequest.NoLessSafeRedirectPolicy)
+    resources = contextlib.ExitStack()
+    resources.callback(manager.deleteLater)
+    if cleanup is not None:
+        resources.callback(cleanup)
+    try:
+        target = resources.enter_context(open(output, "wb")) if output is not None else None
+        request = QtNetwork.QNetworkRequest(QtCore.QUrl(url))
+        request.setRawHeader(b"User-Agent", updater._USER_AGENT.encode("ascii"))
+        if output is None:
+            request.setRawHeader(b"Accept", b"application/vnd.github+json")
+            request.setRawHeader(b"X-GitHub-Api-Version", b"2022-11-28")
+        reply = manager.get(request)
+        deadline = QtCore.QTimer(manager)
+        deadline.setSingleShot(True)
+        deadline.setTimerType(QtCore.Qt.PreciseTimer)
+        error_message = ""
+
+        def cancel():
+            global _cancel_update_request
+            if _cancel_update_request is cancel:
+                _cancel_update_request = None
+            deadline.stop()
+            reply.blockSignals(True)
+            reply.abort()
+            with contextlib.suppress(OSError):
+                resources.close()
+
+        def read():
+            nonlocal error_message
+            try:
+                target.write(bytes(reply.readAll()))
+            except OSError as error:
+                error_message = str(error)
+                reply.abort()
+
+        def expired():
+            nonlocal error_message
+            error_message = "Update request timed out."
+            reply.abort()
+
+        def finished():
+            nonlocal error_message
+            global _cancel_update_request
+            deadline.stop()
+            if _cancel_update_request is cancel:
+                _cancel_update_request = None
+            if target is not None:
+                if not error_message and reply.error() == QtNetwork.QNetworkReply.NoError:
+                    read()
+                try:
+                    target.close()
+                except OSError as error:
+                    error_message = str(error)
+            error = error_message or (reply.errorString() if reply.error() != QtNetwork.QNetworkReply.NoError else "")
+            data = bytes(reply.readAll()) if target is None and not error else None
+            try:
+                done(data, error)
+            finally:
+                resources.close()
+
+        if target is not None:
+            reply.readyRead.connect(read)
+        if progress is not None:
+            reply.downloadProgress.connect(lambda received, total: progress(
+                "Downloading update...", received / total if total > 0 else None))
+        reply.finished.connect(finished)
+        deadline.timeout.connect(expired)
+        _cancel_update_request = cancel
+        deadline.start(timeout_ms)
+    except BaseException:
+        resources.close()
+        raise
+
+
 def _update_progress_dialog():
     dlg = QtWidgets.QProgressDialog("Downloading update...", None, 0, 0, _parent())
     dlg.setWindowTitle("Universal SPP")
@@ -606,31 +714,97 @@ def _update_progress_dialog():
         else:
             dlg.setRange(0, 100)
             dlg.setValue(max(0, min(100, int(fraction * 100))))
-        app = QtWidgets.QApplication.instance()
-        if app:
-            app.processEvents()
 
     return dlg, update
 
 
 def _install_update(info):
-    dlg, update_progress = _update_progress_dialog()
+    resources = contextlib.ExitStack()
+    menu = _menu
     try:
-        updater.install_update(
-            info,
-            plugin_root=os.path.dirname(os.path.abspath(__file__)),
-            timeout=120,
-            progress=update_progress,
-        )
+        work = resources.enter_context(tempfile.TemporaryDirectory(prefix="uspp_update_download_"))
+        resources.enter_context(_busy_operation())
+        dlg, update_progress = _update_progress_dialog()
+        resources.callback(dlg.deleteLater)
+        resources.callback(dlg.close)
+        path = os.path.join(work, info.asset_name)
+
+        def downloaded(_data, error):
+            try:
+                if error:
+                    raise updater.UpdateError(error)
+                update_progress("Verifying update...", None)
+                updater.validate_update_zip(path, info.sha256)
+                update_progress("Installing update...", None)
+                updater.install_zip(path, plugin_root=os.path.dirname(os.path.abspath(__file__)))
+                if _menu is menu:
+                    dialogs.update_installed(info.version)
+            except Exception as error:
+                _log("update install error: " + traceback.format_exc())
+                dialogs.error(f"Update failed.\n{error}", "Universal SPP Updates")
+
+        _update_get(info.download_url, downloaded, timeout_ms=120_000, output=path,
+                    progress=update_progress, cleanup=resources.close)
+    except BaseException:
+        resources.close()
+        raise
+
+
+def _show_update_result(manual, menu, data, error):
+    global _update_check_running
+    try:
+        if _menu is not menu:
+            return
+        settings = updater.load_settings()
+        if not manual and not settings["auto_check_enabled"]:
+            return
+        try:
+            if error:
+                raise updater.UpdateError(error)
+            info = updater.latest_update_from_releases(json.loads(data.decode("utf-8")),
+                include_prereleases=settings.get("include_prereleases", False))
+        except Exception as problem:
+            if manual:
+                dialogs.error(f"Could not check for updates.\n{problem}", "Universal SPP Updates")
+            else:
+                _log(f"update check skipped: {problem}")
+            return
+        if info is None:
+            if manual:
+                dialogs.up_to_date(updater.PLUGIN_VERSION)
+            return
+        if not manual and settings.get("skipped_version") == info.version:
+            _log(f"update v{info.version} skipped by user preference")
+            return
+        action, disable_auto = dialogs.prompt_update(info.version, updater.PLUGIN_VERSION, automatic=not manual)
+        if _menu is not menu:
+            return
+        if disable_auto:
+            settings["auto_check_enabled"] = False
+            updater.save_settings(settings)
+        if action == "skip":
+            settings["skipped_version"] = info.version
+            updater.save_settings(settings)
+        elif action == "install":
+            try:
+                _install_update(info)
+            except Exception as problem:
+                _log("update install error: " + traceback.format_exc())
+                dialogs.error(f"Update failed.\n{problem}", "Universal SPP Updates")
     finally:
-        dlg.close()
-        dlg.deleteLater()
-    dialogs.update_installed(info.version)
+        if _menu is menu:
+            _update_check_running = False
+
+
+def _receive_update_result(manual, menu, data, error):
+    global _pending_update
+    _pending_update = partial(_show_update_result, manual, menu, data, error)
+    _deliver_update_result()
 
 
 def _check_for_updates(manual=False):
     global _update_check_running
-    if _update_check_running:
+    if _menu is None or _update_check_running:
         return
     if _operation_active:
         if manual:
@@ -639,54 +813,19 @@ def _check_for_updates(manual=False):
             QtCore.QTimer.singleShot(60000, _auto_check_updates)
         return
 
-    _update_check_running = True
     settings = updater.load_settings()
+    if not manual and not updater.should_auto_check(settings):
+        return
+    settings = updater.mark_checked(settings)
+    _update_check_running = True
+    menu = _menu
+
+    received = partial(_receive_update_result, manual, menu)
+
     try:
-        if manual or updater.should_auto_check(settings):
-            settings = updater.mark_checked(settings)
-        else:
-            return
-
-        try:
-            info = updater.get_latest_update(
-                current_version=updater.PLUGIN_VERSION,
-                include_prereleases=settings.get("include_prereleases", False),
-                timeout=10,
-            )
-        except Exception as e:
-            if manual:
-                dialogs.error(f"Could not check for updates.\n{e}", "Universal SPP Updates")
-            else:
-                _log(f"update check skipped: {e}")
-            return
-
-        if info is None:
-            if manual:
-                dialogs.up_to_date(updater.PLUGIN_VERSION)
-            return
-
-        if not manual and settings.get("skipped_version") == info.version:
-            _log(f"update v{info.version} skipped by user preference")
-            return
-
-        action, disable_auto = dialogs.prompt_update(info.version, updater.PLUGIN_VERSION, automatic=not manual)
-        if disable_auto:
-            settings["auto_check_enabled"] = False
-            updater.save_settings(settings)
-        if action == "skip":
-            settings["skipped_version"] = info.version
-            updater.save_settings(settings)
-            return
-        if action != "install":
-            return
-
-        try:
-            _install_update(info)
-        except Exception as e:
-            _log("update install error: " + traceback.format_exc())
-            dialogs.error(f"Update failed.\n{e}", "Universal SPP Updates")
-    finally:
-        _update_check_running = False
+        _update_get(f"{updater.RELEASES_API_URL}?per_page=30", received, timeout_ms=10_000)
+    except Exception as error:
+        received(None, str(error))
 
 
 def on_check_updates():
@@ -706,6 +845,8 @@ def on_plugin_settings():
 
 
 def _auto_check_updates():
+    if _menu is None:
+        return
     try:
         mw = _parent()
         if mw is not None and hasattr(mw, "isVisible") and not mw.isVisible():
@@ -764,6 +905,7 @@ def start_plugin():
 
 def close_plugin():
     global _menu, _actions, _file_action
+    _stop_update_requests()
     try:
         sp_event.DISPATCHER.disconnect(sp_event.GraphicalUserInterfaceStarted, _on_gui_started)
     except Exception:

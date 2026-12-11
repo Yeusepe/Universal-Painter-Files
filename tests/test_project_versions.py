@@ -38,6 +38,49 @@ class ProjectVersionTests(unittest.TestCase):
         self.assertEqual(_painter_version(_parse_project_settings(settings_bytes())),
                          dict(major=12, minor=1, patch=5))
 
+    def test_version_records_survive_every_stream_chunk_boundary(self):
+        raw = settings_bytes()
+        expected = _parse_project_settings(raw)
+        for split in range(1, len(raw)):
+            with self.subTest(split=split):
+                self.assertEqual(_parse_project_settings((raw[:split], raw[split:])), expected)
+        self.assertEqual(_parse_project_settings(bytes([value]) for value in raw), expected)
+
+    def test_profile_filename_uses_the_resolved_directory(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, SPP_PROFILE_DIR=directory):
+            path = Path(directory) / 'custom.json'
+            path.write_text(json.dumps({'from': '12', 'to': '11', 'blacklist': ['RetainedRule']}), encoding='utf-8')
+            for name in ('custom', 'custom.json', str(path)):
+                with self.subTest(name=name):
+                    self.assertEqual(migration_profile.load(name).blacklist, ['RetainedRule'])
+
+    def test_selected_profile_resources_and_overrides_cannot_be_silently_ignored(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, SPP_PROFILE_DIR=directory):
+            path = Path(directory) / 'custom.json'
+            path.write_text(json.dumps({'defaults_file': 'required.json'}), encoding='utf-8')
+            with self.assertRaises(FileNotFoundError):
+                migration_profile.load('custom')
+            (Path(directory) / 'required.json').write_text('{}', encoding='utf-8')
+            (Path(directory) / 'custom.overrides.json').write_text('{invalid', encoding='utf-8')
+            with self.assertRaises(json.JSONDecodeError):
+                migration_profile.load('custom')
+
+    def test_baseline_profile_is_not_rewritten_from_installed_sample_types(self):
+        from sdk.hbo_fixtures import RegistryFixture
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            profiles, samples = base / 'profiles', base / 'resources/samples'
+            profiles.mkdir()
+            samples.mkdir(parents=True)
+            (profiles / 'v12.1_to_v12.json').write_text(json.dumps(
+                {'from': '12.1', 'to': '12', 'blacklist': ['BlacklistedType']}), encoding='utf-8')
+            with h5py.File(samples / 'sample.spp', 'w') as native:
+                native.create_dataset('paint/document.bin', data=np.frombuffer(
+                    RegistryFixture().build(('BlacklistedType', [])), dtype='u1'))
+            with mock.patch.dict(os.environ, SPP_TARGET_BINARY=str(base / 'Painter.exe')):
+                self.assertEqual(migration_profile._major_baseline_profile('12', str(profiles)).blacklist,
+                                 ['BlacklistedType'])
+
     def test_zero_and_missing_save_components_never_mix_with_creation(self):
         for saved, expected in [((12, 0, 0), dict(major=12, minor=0, patch=0)),
                                 ((12,), dict(major=12, minor=0))]:
@@ -94,14 +137,21 @@ class ProjectVersionTests(unittest.TestCase):
         for target in ('12', '11', '10', '9', '8.1'):
             with self.subTest(target=target):
                 profile = migration_profile.load(f'v12.1_to_v{target}')
-                with mock.patch('spp_builder.PROFILE', profile):
-                    builder = SPPBuilder()
-                    self.assertEqual(builder._get_target_data_version('resources/123.spexp',
-                        {'data_version': 5}), 4)
-                    self.assertEqual(builder._get_target_data_version('resources/456.spexp',
-                        {'data_version': 3}), 3)
-                    self.assertEqual(builder._get_target_data_version('paint/document.bin',
-                        {'data_version': 91}), profile.data_version_map['paint/document.bin'])
+                self.assertEqual(profile.data_version_for('resources/123.spexp', 5), 4)
+                self.assertEqual(profile.data_version_for('resources/456.spexp', 3), 3)
+                self.assertEqual(profile.data_version_for('paint/document.bin', 91),
+                                 profile.data_version_map['paint/document.bin'])
+
+    def test_ordered_version_caps_follow_intermediate_dataset_names(self):
+        first = migration_profile.MigrationProfile(dict(target_max_data_version=40,
+            dataset_renames={'old.bin': 'middle.bin'}, data_version_map={'middle.bin': 30}), str(ROOT))
+        second = migration_profile.MigrationProfile(dict(target_max_data_version=50,
+            dataset_renames={'middle.bin': 'final.bin'}), str(ROOT))
+        profile = migration_profile._compose([first, second])
+        self.assertEqual(profile.dataset_renames['old.bin'], 'final.bin')
+        self.assertEqual(profile.data_version_for('old.bin', 90), 30)
+        self.assertEqual(profile.data_version_for('other.bin', 90), 40)
+        self.assertEqual(profile.data_version_for(None, 90), 40)
 
     def test_pack_plan_and_build_detect_content_and_stamp_actual_boundary(self):
         with tempfile.TemporaryDirectory() as td:

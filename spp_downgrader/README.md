@@ -19,7 +19,7 @@ that the Painter plugin calls.
 
 ```powershell
 python --version          # 3.11 or newer
-pip install h5py numpy mmh3 PyYAML
+pip install h5py numpy mmh3 lz4 pyspng
 ```
 
 Maintainer tools:
@@ -82,6 +82,13 @@ process.
 | `build --uspp <file.uspp> --target <version> -o <out.spp>` | Rebuilds a native `.spp` for the target version or for the stored version when the target can upgrade natively. |
 | `convert <in.spp> --target <version> -o <out.spp>` | One-shot `.spp` -> `.spp`: packs to a temporary `.uspp`, then builds the target. Supports `--keep-uspp`, `--raster-capture-dir`, and `--raster-budget-mb`. |
 
+A supplied raster capture directory must have its manifest and every listed
+asset. Required requests must remain covered in the packed result. Missing
+captures, attachment failures and budget overflow fail the pack; they no longer
+publish a warning-only incomplete archive or replace an earlier output. Identical
+capture bytes share the actual stored member even when source extensions differ.
+
+
 Version labels can include a patch, such as `10`, `12.1`, or `12.1.5`.
 The source revision is detected from the last-save fields inside the project,
 regardless of its filename or the version that originally created it. `info` and
@@ -133,9 +140,29 @@ later.
 | `data/*.bin` | Raw dataset bytes used to rebuild the project. |
 | `decoded/*.json` | Optional decoded HBO JSON when using the low-level extractor with HBO decoding enabled. |
 
-The normal `pack` path keeps the archive focused on rebuild data. It skips the
-source texture cache because the cache is invalid after a downgrade and Painter
-can recompute it on open.
+Payload filenames are opaque numeric names. Follow each dataset's `data_file`
+and `decoded_file` references in `datasets.json`; native paths such as `a/b`
+and `a_b` stay distinct. The low-level extractor's `--format raw` writes the same
+explicit references as a directory, with native bytes under `data/` and metadata
+in separate JSON files. It requires a new destination directory. File exports
+are completed privately before replacing the selected output; input aliases are
+rejected and a failed write preserves the previous output.
+
+The normal `pack` path retains source texture caches for exact reconstruction.
+A downgrade drops them because the transformed document needs re-evaluation.
+Required dataset read failures stop packing; unreadable data is never substituted
+with an empty payload. Native link aliases/cycles and soft/external links are
+reported as unsupported before extraction rather than partially packed.
+
+Packing and raw directory output stream supported numeric payloads in C order
+through chunks of at most 1 MiB, rather than retaining every dataset. Metadata and
+HDF5's own caches/filter buffers still use memory. Explicit `--decode-hbo` can
+materialize individual streams and decoded views; normal packing does not.
+
+The low-level source API uses `with extractor.extract() as extraction:`. Finish
+`save_as_uspp`, `save_raw` or metadata output inside that scope. Each dataset's
+`data` is a live h5py Dataset, and leaving the context closes the native source.
+The CLI manages this lifetime automatically.
 
 ## Pipeline
 
@@ -149,6 +176,11 @@ For datasets that look like HBO streams, the extractor records the HBO header.
 The normal pack path stores raw bytes instead of fully decoded object JSON
 because the builder can decode transformable HBO streams from those raw bytes
 during the downgrade step.
+
+Decoded JSON sidecars are inspection output, not a native reconstruction source.
+The builder requires original payload bytes and uses the existing typed native
+serializer for migration. The distinct binary-container helper can still wrap
+already encoded raw blobs; no Python-value-to-native type inference remains.
 
 ### 2. Plan
 
@@ -174,6 +206,20 @@ datasets, creation properties, attributes, and transformed payloads into a new
 When the target is older, the command sets the active profile before importing
 the builder. That matters because the HBO serializer and profile loader bind
 profile data at import time.
+
+Selected profile/default/override failures stop conversion. There is no YAML
+fallback configuration or installation-sample scan that changes the selected
+rules. Packing and exact rebuilding do not load unrelated migration resources.
+For source use, prefer `uspp_tool.py build --target` so the command selects the
+actual source/target profile. Direct migration callers must select `SPP_PROFILE`;
+there is no implicit v11-to-v10 migration attached to ordinary imports.
+
+Normal HBO migration parses actual frames and collects their type definitions;
+it does not scan opaque strings/blobs for guessed entries. Invalid type references
+fail instead of using guesses. The existing `max_array_items` argument reaches
+both registry and inline array loops, including nested objects. Explicit maintainer
+scanning tools and the optional lossy decoded JSON view are separate from this
+native migration path.
 
 When the target is the same or newer, `build` skips the downgrade profile and
 rebuilds the stored version. Newer Painter versions then use their own native
@@ -203,17 +249,33 @@ the HBO object streams inside some datasets.
   Binary values are preserved without treating them as UTF-8 text.
 - **Checksums:** changed datasets get fresh `m3_x64_128` attributes. The seed is
   `0xF13A0239`, matching Painter's MurmurHash3 x64 128 checksum.
-- **Texture cache:** `texture-cache/*` is stripped because it belongs to the
-  source version's engine and source document state. Painter rebuilds it.
+- **Texture cache:** exact/source-preserving builds retain `texture-cache/*`.
+  Downgrades strip it because the document state changed; Painter rebuilds it.
 - **Shader compatibility:** for v10-and-below targets, the builder can inject
   small GLSL stubs for shader helper functions that newer embedded shaders call
   but older runtimes do not define.
 - **Substance graph compatibility:** for v8.1 targets, embedded substance graph
-  formats newer than the target engine can read are detected and dropped when no
-  compatible graph can be used.
+  archives inspected with optional py7zr are associated with their native resource
+  version tokens. References to an incompatible resource are dropped by exact
+  token, never by a graph-name substring. Exact/source-preserving builds skip
+  this compatibility scan. An unavailable or failed inspection does not establish
+  that the graph is compatible.
+- **Fill settings:** the former unconditional bitmap normalizer is removed.
+  Existing transform, filtering/addressing, enabled state, channel selection and
+  source values pass through the typed migration rules and target schema.
+  Existing fill symmetry and material-stack type are also retained when supported;
+  they are not erased and replaced from a sample project's defaults.
+- **Container changes:** zero/one-item array-to-object changes preserve their
+  declared representation. Additional objects discarded by a single-object rule
+  appear in plan losses with dataset, field and count; builds report the actual
+  discard. The SDK requires its existing loss approval for that conversion.
 - **HDF5 fidelity:** group and dataset creation properties, byte order, fill
   values, compression settings, root attributes, and dataset attributes are
   copied where h5py allows it.
+- **Streaming rebuild:** unchanged payloads are written in bounded C-order blocks
+  rather than materialized as whole arrays. Real transform candidates still
+  buffer. Synthetic 512 MiB and 8 GiB exact round trips passed under a 256 MiB
+  worker ceiling; the 8 GiB operation used larger explicit time/disk budgets.
 
 ### HBO Stream Level
 
@@ -231,7 +293,13 @@ Key behaviors:
   the actual object fields.
 - **Schema projection:** each object is projected to the target schema. Members
   unknown to the target are dropped, members are ordered the way the target
-  expects, and missing required members can be synthesized from target defaults.
+  expects, and explicit empty target schemas produce zero fields. Plans report
+  actual removed source fields through the existing loss approval; direct CLI
+  builds warn about removals. Temporary generated fields do not invent source
+  losses. The shipped sample-value files are removed. Missing observed members
+  stay absent unless an explicit migration rule supplies their value; an observed
+  member list is not a mandatory-field definition. Explicit `required_fields`
+  without a source/mapped value block conversion with a specific explanation.
 - **Null objects:** source null or empty nameless objects are written as target
   null objects instead of malformed empty values.
 - **UID preservation:** object IDs are not rewritten. Other streams can refer to
@@ -245,9 +313,6 @@ Key behaviors:
   enum indexes to bitmasks.
 - **Primitive retyping:** known primitive width changes can be applied per field
   or globally by primitive code.
-- **Target member allowlist:** the builder can load target-version member names
-  from the installed Painter binary path or generated member data, then drop
-  members the target reader rejects.
 - **Baking migration:** baker IDs, tweak names, tweak order, and tweak primitive
   types are projected to the target baking schema while preserving compatible
   values.
@@ -266,6 +331,13 @@ profiles/v10_to_v9.json
 profiles/v9_to_v8.1.json
 ```
 
+Multi-step conversion executes these profiles in order. Each step consumes the
+previous step's native encoding and applies its own schema, defaults, primitive
+widths and data-version rules. Dataset names follow their intermediate renames.
+The combined profile is a planning summary; its merged field dictionaries are
+not an equivalent one-pass converter. Captured-pixel replacements run once on
+the original graph, and later steps convert that result normally.
+
 A sibling `*.overrides.json` file deep-merges over the generated base. Dicts
 merge key by key, lists are unioned, and scalar values override. Put hand-written
 knowledge in the override file when you want the generated base to stay
@@ -277,8 +349,9 @@ Common profile keys:
 | --- | --- |
 | `from` / `to` | Adjacent version labels for the step. |
 | `source_format` / `target_format` | HBO binary codec names, such as `registry` or `inline`. |
-| `schema_file` | Target object schema, type name to ordered member list. |
-| `defaults_file` | Target default values used when a required member is missing from the source. |
+| `schema_file` | Target type to ordered allowed/observed members; presence in this list alone does not make a field mandatory. |
+| `required_fields` | Explicit type-to-field requirements backed by actual target behavior; missing source/mapped values block conversion. Never inferred from sample frequency. |
+| `defaults` / `defaults_file` | Explicit rule/caller-authored values for missing members; the shipped sampled project-value files are removed. |
 | `baking_schema_file` | Target baker ID to ordered tweak list. |
 | `target_max_data_version` | Fallback cap for HBO data versions. |
 | `data_version_map` | Per-dataset HBO data version values; wildcard entries cap resource versions. |
@@ -292,12 +365,11 @@ Common profile keys:
 | `primitive_retype` | Global primitive code changes for every matching primitive. |
 | `baking_tweak_rename` | Baking tweak name changes. |
 | `baking_baker_id_rename` | Baking baker ID changes. |
-| `schema_add` / `defaults_add` | Hand-added target schema/default entries for cases missing from the corpus. |
+| `schema_add` / `defaults_add` | Explicit schema additions and rule-authored migration values; another project's observed value is not a default. |
 
-Profile composition is transitive. If one step says `A -> B` and the next says
-`B -> C`, a composed downgrade treats it as `A -> C`. Blacklists union. The final
-target schema and defaults win because the output only needs to satisfy the final
-Painter version.
+If one step says `A -> B` and the next says `B -> C`, execution applies both
+steps in order, including each step's own schema, explicit requirements and
+migration values. A final schema cannot replace the intermediate operations.
 
 ## Adding Support For A New Version
 
@@ -309,7 +381,7 @@ Painter versions.
 python spp_downgrader\debug\automap.py NEWER.spp OLDER.spp
 
 # A folder of adjacent reference files.
-python spp_downgrader\debug\automap.py --corpus path\to\Old_to_new --non-interactive
+python spp_downgrader\debug\automap.py --corpus path\to\reference-projects --non-interactive
 ```
 
 `automap.py` decodes both object trees and derives as much profile data as it
@@ -321,8 +393,23 @@ corpus files can have arbitrary names. Versioned filenames remain a fallback whe
 settings are unavailable. The newest patch in each major/minor family is selected.
 
 When it cannot infer something confidently, interactive mode asks once and saves
-the answer under `profiles/decisions/`. Non-interactive mode writes a best guess
-where possible and marks uncertain entries for review.
+the answer under `profiles/decisions/`. A saved keep/skip decision takes precedence
+over automatic rules. Non-interactive mode leaves uncertain entries as TODOs;
+it does not apply a guess. Decisions bind the actual source/target proposal,
+including target fields, codes and value mappings. Older signatures that omitted
+that information are not silently reused; confirm the current proposal again.
+
+Target fields observed in later streams are merged with their observed ordering.
+Contradictory ordering or an undecoded target stream stops rule generation before
+writing a destructive profile. Target decoding is reused when writing the schema.
+Observed project values are not migration defaults: the mapper neither generates
+defaults files nor automatically references one. The five old sampled-value files
+and copied smudge values are deleted. Existing baking parameters pass through the
+v11-to-v10 rule instead of being erased and replaced from a reference project.
+Some observed target fields still lack established mappings or requiredness;
+structural serialization alone does not establish Painter acceptance or fidelity.
+
+`--dry-run` writes no files or directories, including with `--register-primitive`.
 
 A useful reference project should exercise the features you care about:
 
@@ -340,13 +427,15 @@ corpus, the generated profile cannot learn it.
 Run the corpus verifier after generating or editing profiles:
 
 ```powershell
-python spp_downgrader\debug\automap.py --corpus Old_to_new --verify
+python spp_downgrader\debug\automap.py --corpus path\to\reference-projects --verify
 ```
 
 The verifier downgrades each adjacent pair and checks the result against the
 native lower-version reference. It looks for foreign types, unknown primitive
 codes, field mismatches, version stamp problems, and other issues that would
 make the target reader unhappy.
+Each result reports `compared_streams`; zero matching/decoded comparisons fails
+with no conversion evidence. Passing is a structural check, not rendering proof.
 
 To explain the cumulative cost of a composed downgrade:
 

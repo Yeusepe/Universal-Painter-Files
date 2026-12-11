@@ -16,7 +16,6 @@ S_MASK_STACK = "mask_stack"
 S_CONTENT_ACTION = "content_action"
 S_LAYER = "layer"
 S_GROUP = "group"
-S_EFFECT_OVERLAY = "effect_overlay"
 S_FULL_STACK_CHANNEL = "full_stack_channel"
 
 K_MASK = "mask"
@@ -81,19 +80,6 @@ def _blend_mode(obj):
     return None
 
 
-def _has_mask_actions(fields):
-    mask = _field(fields, "maskActions")
-    if not mask or mask[2][0] != "object" or not isinstance(mask[2][1], tuple):
-        return False
-    items = _field(mask[2][1][1], "items")
-    return bool(
-        items
-        and items[2][0] == "array"
-        and items[2][1][0] == "object"
-        and items[2][1][1]
-    )
-
-
 class RasterRequest:
     __slots__ = (
         "id", "dataset", "target", "scope", "kind", "object_type", "reason",
@@ -106,7 +92,7 @@ class RasterRequest:
                  object_type=None, reason="", path=(), layer_uid=None,
                  stack_uid=None, object_uid=None, label=None,
                  material_index=None, material_name=None, stack_index=None, capture=None,
-                 preserves_editability="partial", visual_confidence="exact"):
+                 preserves_editability="partial", visual_confidence="unverified"):
         self.dataset = dataset
         self.target = target
         self.scope = scope
@@ -133,10 +119,8 @@ class RasterRequest:
             boundary = self.layer_uid
         elif self.scope == S_GROUP:
             boundary = self.object_uid or self.layer_uid
-        elif self.scope == S_EFFECT_OVERLAY:
-            boundary = self.layer_uid
         elif self.scope == S_FULL_STACK_CHANNEL:
-            boundary = self.stack_uid or self.dataset
+            boundary = self.stack_uid if self.stack_uid is not None else [self.material_index, self.stack_index]
         else:
             boundary = self.object_uid or self.path
         seed = {
@@ -191,7 +175,6 @@ class RasterPlanner:
             "layer_uid": None,
             "layer_type": None,
             "layer_label": None,
-            "layer_has_mask": False,
             "stack_uid": None,
             "root_stack_uid": None,
             "in_fill_sources": False,
@@ -258,16 +241,11 @@ class RasterPlanner:
     def _scope_for(self, obj_name, ctx, verdict):
         if ctx.get("substack") == _classify.MASK:
             return S_MASK_STACK, K_MASK
-        # `mapexport.save([uid, channel])` renders leaf layers, but group UIDs
-        # produce transparent images. A masked effect can still be separated by
-        # pairing the evaluated stack channel with its independently capturable
-        # layer mask. Unmasked effects require the whole channel fallback.
+        # A stack composite already includes group masks; capture it once at that boundary.
         if ctx.get("layer_type") == "DataLayerGroup" and (
             obj_name.startswith(_LOCAL_CONTENT_PREFIXES)
             or obj_name.startswith("DataAction")
         ):
-            if ctx.get("layer_has_mask"):
-                return S_EFFECT_OVERLAY, K_CHANNEL
             return S_FULL_STACK_CHANNEL, K_CHANNEL
         # All action/source captures exposed by the v8 API are complete layer
         # renders, including actions that sample lower content.
@@ -296,13 +274,6 @@ class RasterPlanner:
             }
         if scope == S_GROUP and ctx.get("layer_uid") is not None:
             return {"method": "alg.mapexport.save", "selector": [ctx.get("layer_uid"), "<channel>"]}
-        if scope == S_EFFECT_OVERLAY:
-            return {
-                "method": "alg.mapexport.save",
-                "selector": ["<material>", "<stack>", "<channel>"],
-                "mask_selector": [ctx.get("layer_uid"), "mask"],
-                "channel_mask": channel_mask,
-            }
         return {
             "method": "alg.mapexport.save",
             "selector": ["<material>", "<stack>", "<channel>"],
@@ -333,7 +304,7 @@ class RasterPlanner:
             preserves_editability=(
                 "low" if scope in (S_GROUP, S_FULL_STACK_CHANNEL) else "partial"
             ),
-            visual_confidence="exact",
+            visual_confidence="unverified",
         )
         self._add(req)
 
@@ -352,7 +323,6 @@ class RasterPlanner:
             nctx["layer_uid"] = uid
             nctx["layer_type"] = obj_name
             nctx["layer_label"] = _label(obj)
-            nctx["layer_has_mask"] = _has_mask_actions(fields)
         if obj_name in ("DataStackActions", "DataStackLayers"):
             nctx["stack_uid"] = uid
         if obj_name == "DataStackLayers" and nctx.get("root_stack_uid") is None:
@@ -377,6 +347,9 @@ class RasterPlanner:
                 self._request(obj, nctx, bv)
 
         for name, _tcode, value in fields:
+            # Saved selections have their own action stacks outside the rendered layer tree.
+            if obj_name == "DataMaterialStack" and name == "selections":
+                continue
             self._visit_value(value, self._ctx_for_field(nctx, obj_name, name))
 
     def _ctx_for_field(self, ctx, obj_name, field_name):

@@ -7,6 +7,7 @@ compatible BGRA8 shape observed in the installed sample projects.
 import hashlib
 import struct
 
+import h5py
 import lz4.block
 import numpy as np
 import pyspng
@@ -265,17 +266,34 @@ def build_resource_toc(mapping):
 
 def _set_hash_attr(ds, data, hash_func):
     h0, h1 = hash_func(data)
-    ds.attrs["m3_x64_128"] = np.array([h0, h1], dtype=np.uint64)
+    ds.attrs.modify("m3_x64_128", np.array([h0, h1], dtype=np.uint64))
 
 
 def _write_dataset(group, name, data, hash_func):
-    if name in group:
-        del group[name]
     arr = np.frombuffer(data, dtype=np.uint8)
-    kwargs = {}
-    if len(data) > 0x8000:
-        kwargs["chunks"] = (min(len(data), 0x10000),)
-    ds = group.create_dataset(name, data=arr, **kwargs)
+    if name in group:
+        original = group[name]
+        if original.dtype != np.dtype('uint8') or original.ndim != 1:
+            raise RasterResourceError(f"Unsupported resource dataset layout: {original.name}")
+        # An unlinked dataset stays open while its object ID is held here.
+        maximum = original.maxshape[0]
+        maximum = h5py.h5s.UNLIMITED if maximum is None else max(maximum, len(data))
+        space = h5py.h5s.create_simple(arr.shape, (maximum,))
+        properties = original.id.get_create_plist()
+        del group[name]
+        ds = h5py.Dataset(h5py.h5d.create(group.id, name.encode('utf-8'),
+                                        original.id.get_type(), space, dcpl=properties))
+        ds[...] = arr
+        for key in original.attrs:
+            attribute = original.attrs.get_id(key)
+            copied = h5py.h5a.create(ds.id, key.encode('utf-8'),
+                                     attribute.get_type(), attribute.get_space())
+            copied.write(np.asarray(original.attrs[key], dtype=attribute.dtype))
+    else:
+        kwargs = {}
+        if len(data) > 0x8000:
+            kwargs["chunks"] = (min(len(data), 0x10000),)
+        ds = group.create_dataset(name, data=arr, **kwargs)
     _set_hash_attr(ds, data, hash_func)
     return ds
 
@@ -304,13 +322,11 @@ def write_prepared_resource(hf, prepared, hash_func):
     toc_map = {}
     if "resources.toc" in hf:
         toc_map = parse_resource_toc(bytes(hf["resources.toc"][()]))
-        del hf["resources.toc"]
     toc_map.setdefault("Alg::ResourceImage", [])
     if prepared["url"] not in toc_map["Alg::ResourceImage"]:
         toc_map["Alg::ResourceImage"].append(prepared["url"])
     toc = build_resource_toc(toc_map)
-    ds = hf.create_dataset("resources.toc", data=np.frombuffer(toc, dtype=np.uint8))
-    _set_hash_attr(ds, toc, hash_func)
+    _write_dataset(hf, "resources.toc", toc, hash_func)
     return {
         "url": prepared["url"],
         "token": token,

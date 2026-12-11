@@ -92,7 +92,7 @@ def confirm_lossy(plan):
     box.setText(text)
     box.setStandardButtons(QtWidgets.QMessageBox.Ok | QtWidgets.QMessageBox.Cancel)
     box.button(QtWidgets.QMessageBox.Ok).setText("Continue")
-    ok = box.exec() == QtWidgets.QMessageBox.Ok
+    ok = _exec(box) == QtWidgets.QMessageBox.Ok
 
     box.deleteLater()
     return ok
@@ -177,7 +177,7 @@ def plugin_settings(settings, last_checked_text, releases_url):
     raster_form.addRow(raster_enabled_cb)
 
     depth_combo = QtWidgets.QComboBox()
-    depth_combo.addItem("Match source channel", "source")
+    depth_combo.addItem("Source (8/16-bit only)", "source")
     depth_combo.addItem("8-bit", "8")
     depth_combo.addItem("16-bit", "16")
     depth_index = depth_combo.findData(settings.get("raster_content_bit_depth", "source"))

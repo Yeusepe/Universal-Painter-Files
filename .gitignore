@@ -6,6 +6,10 @@ __pycache__/
 venv/
 
 # PyInstaller build output
+/build/
+/dist/
+/bindings/dotnet/**/bin/
+/bindings/dotnet/**/obj/
 spp_downgrader/build/
 spp_downgrader/build_pyi/
 spp_downgrader/dist/

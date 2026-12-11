@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:uspp:schema:manifest:1.0",
+  "title": "Recognized USPP container manifest",
+  "type": "object",
+  "anyOf": [
+    {"required": ["format_version"], "properties": {"format_version": {"const": 2}}},
+    {"required": ["version"], "properties": {"version": {"const": "1.0"}}, "not": {"required": ["format_version"]}}
+  ],
+  "additionalProperties": true
+}

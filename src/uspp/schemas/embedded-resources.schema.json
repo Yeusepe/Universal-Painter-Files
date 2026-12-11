@@ -1,0 +1,441 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:uspp:schema:embedded-resources:1.0",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/inventory"
+    },
+    {
+      "$ref": "#/$defs/extraction"
+    }
+  ],
+  "$defs": {
+    "hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^embedded-[a-f0-9]{32}$"
+    },
+    "source": {
+      "$ref": "urn:uspp:schema:export-plan:1.0#/$defs/source"
+    },
+    "range": {
+      "type": "object",
+      "required": [
+        "member",
+        "source_sha256",
+        "offset",
+        "length",
+        "charset"
+      ],
+      "properties": {
+        "member": {
+          "type": "string"
+        },
+        "source_sha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "length": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "charset": {
+          "const": "utf-16-be"
+        },
+        "encoding": {
+          "const": "base64"
+        },
+        "data": {
+          "type": "string",
+          "contentEncoding": "base64"
+        }
+      },
+      "additionalProperties": false,
+      "dependentRequired": {
+        "encoding": [
+          "data"
+        ],
+        "data": [
+          "encoding"
+        ]
+      }
+    },
+    "reference": {
+      "type": "object",
+      "required": [
+        "dataset",
+        "member",
+        "size",
+        "present"
+      ],
+      "properties": {
+        "dataset": {
+          "type": "string"
+        },
+        "member": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "present": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "entry": {
+      "type": "object",
+      "required": [
+        "id",
+        "group_index",
+        "url_index",
+        "status",
+        "known_type",
+        "resource_type",
+        "identifier",
+        "payload",
+        "metadata",
+        "integrity",
+        "association"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "group_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "url_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "status": {
+          "enum": [
+            "matched",
+            "missing",
+            "unresolved",
+            "ambiguous"
+          ]
+        },
+        "known_type": {
+          "enum": [
+            "Alg::ResourceImage",
+            null
+          ]
+        },
+        "resource_type": {
+          "$ref": "#/$defs/range"
+        },
+        "identifier": {
+          "$ref": "#/$defs/range"
+        },
+        "payload": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/reference"
+            }
+          ]
+        },
+        "metadata": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/reference"
+            }
+          ]
+        },
+        "integrity": {
+          "const": "unverified_until_read"
+        },
+        "association": {
+          "enum": [
+            "image_version_token_to_logical_dataset",
+            "unresolved"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "inventory": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "kind",
+        "status",
+        "source",
+        "toc",
+        "entries",
+        "entry_count",
+        "groups",
+        "binary_data",
+        "embedded_bytes",
+        "policies",
+        "coverage",
+        "diagnostics"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "1.0"
+        },
+        "kind": {
+          "const": "uspp-embedded-resources"
+        },
+        "status": {
+          "enum": [
+            "inspected",
+            "partial"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/source"
+        },
+        "toc": {
+          "type": "object",
+          "required": [
+            "dataset",
+            "member",
+            "size",
+            "present",
+            "sha256",
+            "status"
+          ],
+          "properties": {
+            "dataset": {
+              "const": "resources.toc"
+            },
+            "member": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "size": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "present": {
+              "type": "boolean"
+            },
+            "sha256": {
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "#/$defs/hash"
+                }
+              ]
+            },
+            "status": {
+              "enum": [
+                "absent",
+                "decoded",
+                "invalid",
+                "unsupported",
+                "limited"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/entry"
+          }
+        },
+        "entry_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "groups": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "index",
+              "offset",
+              "resource_type",
+              "url_count"
+            ],
+            "properties": {
+              "index": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "offset": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "resource_type": {
+                "$ref": "#/$defs/range"
+              },
+              "url_count": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "binary_data": {
+          "enum": [
+            "source_references",
+            "embedded_values"
+          ]
+        },
+        "embedded_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "policies": {
+          "type": "object",
+          "required": [
+            "archive",
+            "decode",
+            "export"
+          ],
+          "properties": {
+            "archive": {
+              "type": "object"
+            },
+            "decode": {
+              "type": "object"
+            },
+            "export": {
+              "type": "object"
+            }
+          },
+          "additionalProperties": false
+        },
+        "coverage": {
+          "type": "object",
+          "required": [
+            "mapping",
+            "complete_dependency_inventory",
+            "evaluated",
+            "followed_references",
+            "unindexed_datasets"
+          ],
+          "properties": {
+            "mapping": {
+              "const": "image_version_token_to_logical_dataset"
+            },
+            "complete_dependency_inventory": {
+              "const": false
+            },
+            "evaluated": {
+              "const": false
+            },
+            "followed_references": {
+              "const": false
+            },
+            "unindexed_datasets": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "diagnostics": {
+          "$ref": "urn:uspp:schema:result:1.0#/properties/diagnostics"
+        }
+      },
+      "additionalProperties": false
+    },
+    "extraction": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "kind",
+        "status",
+        "source",
+        "resource_id",
+        "part",
+        "binding",
+        "format",
+        "evaluated"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "1.0"
+        },
+        "kind": {
+          "const": "uspp-embedded-resource-extraction"
+        },
+        "status": {
+          "const": "success"
+        },
+        "source": {
+          "$ref": "#/$defs/source"
+        },
+        "resource_id": {
+          "$ref": "#/$defs/id"
+        },
+        "part": {
+          "enum": [
+            "payload",
+            "metadata"
+          ]
+        },
+        "binding": {
+          "type": "object",
+          "required": [
+            "dataset",
+            "member",
+            "size",
+            "sha256"
+          ],
+          "properties": {
+            "dataset": {
+              "type": "string"
+            },
+            "member": {
+              "type": "string"
+            },
+            "size": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sha256": {
+              "$ref": "#/$defs/hash"
+            }
+          },
+          "additionalProperties": false
+        },
+        "format": {
+          "const": "native_resource_bytes"
+        },
+        "evaluated": {
+          "const": false
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

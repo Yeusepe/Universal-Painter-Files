@@ -1,4 +1,4 @@
-"""Small value types and the primitive-size loader for the HBO reserializer."""
+"""The primitive-size loader for the HBO reserializer."""
 import os
 import sys
 import json
@@ -20,15 +20,3 @@ def _load_registry_primitive_sizes(defaults):
     except Exception:
         pass
     return merged
-
-
-class MemberDef:
-    def __init__(self, name, type_code):
-        self.name = name
-        self.type_code = type_code
-
-
-class ObjectDef:
-    def __init__(self, name):
-        self.name = name
-        self.members = []

@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:uspp:schema:texture-bundle:1.0",
+  "type": "object",
+  "required": ["schema_version", "kind", "plan_id", "source", "scope", "converter", "provider", "images", "features", "coverage", "native_graphs", "visual_comparison", "diagnostics"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "kind": {"enum": ["uspp-texture-bundle", "uspp-materialx-bundle"]},
+    "plan_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "source": {"$ref": "urn:uspp:schema:export-plan:1.0#/$defs/source"},
+    "scope": {"$ref": "urn:uspp:schema:export-plan:1.0#/$defs/scope"},
+    "images": {"type": "array", "minItems": 1, "items": {"$ref": "urn:uspp:schema:export-plan:1.0#/$defs/image"}},
+    "converter": {"type": "object"}, "provider": {"type": "object"}, "features": {"type": "array"},
+    "coverage": {"const": "explicit_selected_channels_and_tiles"}, "native_graphs": {"const": "omitted"}, "visual_comparison": {"const": "not_performed"},
+    "diagnostics": {"type": "array"}, "material": {"const": "material.mtlx"},
+    "material_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "material_validation": {"type": "object", "required": ["library", "version", "valid"], "properties": {"library": {"const": "MaterialX"}, "version": {"type": "string"}, "valid": {"const": true}}}
+  },
+  "allOf": [{"if": {"properties": {"kind": {"const": "uspp-materialx-bundle"}}}, "then": {"required": ["material", "material_sha256", "material_validation"]}}],
+  "additionalProperties": false
+}

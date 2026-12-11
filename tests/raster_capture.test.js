@@ -20,11 +20,11 @@ function capture(requests, materials = [
   {name: "Body", stacks: [{name: "", channels: ["baseColor"], layers: [{uid: 50}]}]},
   {name: "NewEyes", stacks: [{name: "", channels: ["baseColor"], layers: [{uid: 134}]}]},
   {name: "NewBody", stacks: [{name: "", channels: ["baseColor"], layers: [{uid: 147}]}]}
-]) {
+], options = {}, format = {bitDepth: 8}) {
   const files = {
     "plan.json": JSON.stringify({requests}),
     "preparation.json": JSON.stringify({added_materials: []}),
-    "options.json": "{}"
+    "options.json": JSON.stringify(options)
   }
   const saves = []
   const context = vm.createContext({alg: {
@@ -33,8 +33,11 @@ function capture(requests, materials = [
     })},
     mapexport: {
       documentStructure: () => ({materials}),
-      channelFormat: () => ({bitDepth: 8}),
-      save: (selector, filename) => saves.push({selector: Array.from(selector), filename})
+      channelFormat: () => {
+        if (format instanceof Error) { throw format }
+        return format
+      },
+      save: (selector, filename, config) => saves.push({selector: Array.from(selector), filename, config: {...config}})
     },
     log: {info() {}},
     texturesets: {removeChannel() {}}
@@ -95,3 +98,92 @@ test("legacy full stack plans keep index-based selection", () => {
   const {saves} = capture([request("legacy", undefined, 1, null, "full_stack_channel")])
   assert.deepEqual(saves.map(s => s.selector), [["NewEyes", "", "baseColor"]])
 })
+
+test("source precision is never silently clamped or guessed", () => {
+  for (const format of [{bitDepth: 32}, {}, new Error("format query failed")]) {
+    const {manifest, saves} = capture([request("depth", "Body", 0, 50)], undefined, {}, format)
+    assert.deepEqual(saves, [])
+    assert.deepEqual(manifest.assets, [])
+    assert.equal(manifest.warnings.length, 1)
+    assert.match(manifest.warnings[0], /bit depth|format query failed/)
+  }
+})
+
+test("known source depth and explicit conversion record their requested precision", () => {
+  for (const [options, format, expected] of [
+    [{}, {bitDepth: 16}, 16],
+    [{content_bit_depth: "16"}, {bitDepth: 32}, 16],
+    [{content_bit_depth: "8"}, {}, 8]
+  ]) {
+    const {manifest, saves} = capture([request("depth", "Body", 0, 50)], undefined, options, format)
+    assert.deepEqual(manifest.warnings, [])
+    assert.equal(saves[0].config.bitDepth, expected)
+    assert.equal(manifest.assets[0].requested_bit_depth, expected)
+  }
+})
+
+test("a composited effect cannot be exported as a separable masked overlay", () => {
+  const {manifest, saves} = capture([request("overlay", "Body", 0, 50, "effect_overlay")])
+  assert.deepEqual(saves, [])
+  assert.deepEqual(manifest.assets, [])
+  assert.match(manifest.warnings[0], /full-stack capture plan/)
+})
+
+
+for (const failure of ["second addition", "journal write", "cleanup"]) {
+  test("partial preparation recovers after " + failure, () => {
+    const requests = [request("a", "A", 0, 50), request("b", "B", 1, 60)]
+    requests.forEach(req => { req.kind = "mask" })
+    const files = {"plan.json": JSON.stringify({requests})}
+    const active = new Set(["untouched"])
+    let failedWrite = false
+    let failRemoval = failure === "cleanup"
+    let opened = 0
+    let closed = 0
+    const context = vm.createContext({alg: {
+      fileIO: {open: name => { opened += 1; return {
+        readAll: () => files[name],
+        write: value => {
+          if (failure === "journal write" && !failedWrite && JSON.parse(value).added_materials.length) {
+            failedWrite = true
+            throw new Error("journal write failed")
+          }
+          files[name] = value
+        }, close() { closed += 1 }
+      }}},
+      mapexport: {
+        documentStructure: () => ({materials: [
+          {name: "A", stacks: [{name: "", channels: [], layers: [{uid: 50}]}]},
+          {name: "B", stacks: [{name: "", channels: [], layers: [{uid: 60}]}]}
+        ]}),
+        channelIdentifiers: () => []
+      },
+      texturesets: {
+        addChannel: material => {
+          if (material === "B") {
+            assert.deepEqual(JSON.parse(files["preparation.json"]).added_materials, ["A"])
+            throw new Error("second addition failed")
+          }
+          active.add(material)
+        },
+        removeChannel: material => {
+          if (failRemoval) { throw new Error("cleanup failed") }
+          assert.equal(active.delete(material), true)
+        }
+      }
+    }})
+    vm.runInContext(source, context)
+    assert.throws(() => context.prepareCapture("plan.json", "preparation.json"), /failed/)
+    assert.equal(opened, closed)
+    if (failure === "cleanup") {
+      assert.deepEqual(JSON.parse(files["preparation.json"]).added_materials, ["A"])
+      assert.equal(active.has("A"), true)
+      failRemoval = false
+      context.cleanupCapture("preparation.json")
+    }
+    assert.deepEqual(Array.from(active), ["untouched"])
+    assert.deepEqual(JSON.parse(files["preparation.json"]).added_materials, [])
+    context.cleanupCapture("preparation.json")
+    assert.deepEqual(Array.from(active), ["untouched"])
+  })
+}

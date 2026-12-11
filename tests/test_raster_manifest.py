@@ -18,12 +18,12 @@ class RasterManifestTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             (base / "a.png").write_bytes(b"same")
-            (base / "b.png").write_bytes(b"same")
+            (base / "b.bin").write_bytes(b"same")
             (base / "manifest.json").write_text(json.dumps({
                 "requests": [{"id": "r1"}, {"id": "r2"}],
                 "assets": [
                     {"request_id": "r1", "path": "a.png"},
-                    {"request_id": "r2", "path": "b.png"},
+                    {"request_id": "r2", "path": "b.bin", "mime": "image/png"},
                 ],
             }), encoding="utf-8")
             zip_path = base / "out.uspp"
@@ -33,6 +33,31 @@ class RasterManifestTests(unittest.TestCase):
             with zipfile.ZipFile(zip_path) as z:
                 stored_assets = [n for n in z.namelist() if n.startswith(rm.ASSET_PREFIX)]
                 self.assertEqual(len(stored_assets), 1)
+                for asset in manifest["assets"]:
+                    self.assertEqual(z.read(asset["archive_path"]), b"same")
+                self.assertEqual(manifest["assets"][0]["archive_path"], manifest["assets"][1]["archive_path"])
+
+    def test_required_captures_cannot_be_skipped_or_partly_packed(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "a.png").write_bytes(b"aaaa")
+            (base / "b.png").write_bytes(b"bbbb")
+            cases = [
+                ([], 8),
+                ([{"request_id": "required", "path": "missing.png"}], 8),
+                ([{"request_id": "required"}], 8),
+                ([{"request_id": "required", "path": "a.png"}], 3),
+                ([{"request_id": "required", "path": "a.png"},
+                  {"request_id": "required", "path": "b.png"}], 4),
+            ]
+            for assets, budget in cases:
+                with self.subTest(assets=assets, budget=budget):
+                    (base / "manifest.json").write_text(json.dumps({
+                        "requests": [{"id": "required"}], "assets": assets,
+                    }), encoding="utf-8")
+                    with zipfile.ZipFile(base / "out.uspp", "w") as archive:
+                        with self.assertRaises((ValueError, FileNotFoundError)):
+                            rm.add_capture_dir_to_zip(archive, base, budget_bytes=budget)
 
     def test_duplicate_assets_only_consume_budget_once(self):
         with tempfile.TemporaryDirectory() as td:

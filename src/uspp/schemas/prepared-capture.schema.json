@@ -1,0 +1,223 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:uspp:schema:prepared-capture:1.0",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "kind",
+    "job_id",
+    "blueprint",
+    "native",
+    "conversion_plan",
+    "conversion_plan_sha256",
+    "native_validation",
+    "selector",
+    "settings",
+    "policies",
+    "capture_tested"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "kind": {
+      "const": "uspp-prepared-capture"
+    },
+    "job_id": {
+      "$ref": "#/$defs/sha"
+    },
+    "blueprint": {
+      "allOf": [
+        {
+          "$ref": "urn:uspp:schema:evaluated-images:1.0"
+        },
+        {
+          "properties": {
+            "status": {
+              "const": "partial"
+            },
+            "images": {
+              "maxItems": 0
+            }
+          }
+        }
+      ]
+    },
+    "native": {
+      "type": "object",
+      "required": [
+        "path",
+        "sha256",
+        "size"
+      ],
+      "properties": {
+        "path": {
+          "const": "project.spp"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "conversion_plan": {
+      "const": "conversion-plan.json"
+    },
+    "conversion_plan_sha256": {
+      "$ref": "#/$defs/sha"
+    },
+    "native_validation": {
+      "type": "object"
+    },
+    "selector": {
+      "type": "object",
+      "required": [
+        "material_name",
+        "stack_label",
+        "source_stack_count",
+        "source_version"
+      ],
+      "properties": {
+        "material_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "pattern": "^[^/]+$"
+        },
+        "stack_label": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 4096,
+          "pattern": "^[^/]+$"
+        },
+        "source_stack_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "source_version": {
+          "type": "string",
+          "pattern": "^[0-9]+(?:\\.[0-9]+)?$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "settings": {
+      "allOf": [
+        {"$ref": "#/$defs/settings"},
+        {"required": ["interpretations", "bit_depth", "resolution_log2", "padding", "dilation"]}
+      ]
+    },
+    "policies": {
+      "$ref": "urn:uspp:schema:export-plan:1.0#/$defs/policies"
+    },
+    "capture_tested": {
+      "const": false
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "sha": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "settings": {
+      "type": "object",
+      "required": [
+        "interpretations"
+      ],
+      "properties": {
+        "interpretations": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 5,
+          "propertyNames": {
+            "enum": [
+              "base_color",
+              "roughness",
+              "metallic",
+              "height",
+              "normal"
+            ]
+          },
+          "additionalProperties": {
+            "type": "object",
+            "required": [
+              "color_space",
+              "alpha_mode",
+              "evidence"
+            ],
+            "properties": {
+              "color_space": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "\\S"
+              },
+              "alpha_mode": {
+                "const": "opaque"
+              },
+              "evidence": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096,
+                "pattern": "\\S"
+              },
+              "normal_convention": {
+                "enum": [
+                  null,
+                  "opengl",
+                  "directx"
+                ]
+              },
+              "component": {
+                "enum": [
+                  null,
+                  "r",
+                  "g",
+                  "b",
+                  "a",
+                  "luminance"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "bit_depth": {
+          "default": 16,
+          "enum": [
+            8,
+            16
+          ]
+        },
+        "resolution_log2": {
+          "default": 10,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 15
+        },
+        "padding": {
+          "default": "transparent",
+          "enum": [
+            "transparent",
+            "infinite"
+          ]
+        },
+        "dilation": {
+          "default": 0,
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 256
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

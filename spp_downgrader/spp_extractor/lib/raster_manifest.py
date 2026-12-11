@@ -91,35 +91,31 @@ def add_capture_dir_to_zip(zf, capture_dir, budget_bytes=DEFAULT_BUDGET_BYTES):
         zf.writestr(MANIFEST_NAME, json.dumps(out, indent=2))
         return out
     cap, cap_base = _load_capture_manifest(capture_dir)
-    if not cap:
-        out["warnings"].append("raster capture directory had no manifest.json")
-        zf.writestr(MANIFEST_NAME, json.dumps(out, indent=2))
-        return out
+    if cap is None:
+        raise ValueError("Raster capture directory has no manifest.json")
+    if cap.get("warnings"):
+        raise ValueError("Raster capture reported failures: " + "; ".join(cap["warnings"]))
     out["requests"] = list(cap.get("requests") or [])
     out["skipped_requests"] = list(cap.get("skipped_requests") or [])
-    seen_hashes = set()
+    stored = {}
     total = 0
     for asset in cap.get("assets") or []:
         rel = asset.get("path") or asset.get("file")
         if not rel:
-            out["warnings"].append(f"asset for {asset.get('request_id')} had no path")
-            continue
+            raise ValueError(f"Raster asset for {asset.get('request_id')} has no path")
         p = Path(rel)
         if not p.is_absolute():
             p = cap_base / p
-        if not p.exists():
-            out["warnings"].append(f"missing raster asset: {p}")
-            continue
         sha = _sha256_file(p)
         size = os.path.getsize(p)
-        if sha not in seen_hashes and total + size > budget_bytes:
-            out["warnings"].append(f"raster budget exceeded; skipped {p.name}")
-            continue
+        if sha not in stored and total + size > budget_bytes:
+            raise ValueError(f"Raster budget exceeded by {p.name}; required capture was not packed")
         ext = p.suffix.lower() or ".png"
-        arc = f"{ASSET_PREFIX}{sha}{ext}"
-        if sha not in seen_hashes:
+        arc = stored.get(sha)
+        if arc is None:
+            arc = f"{ASSET_PREFIX}{sha}{ext}"
             zf.write(str(p), arc)
-            seen_hashes.add(sha)
+            stored[sha] = arc
             total += size
         item = dict(asset)
         item.update({
@@ -131,5 +127,8 @@ def add_capture_dir_to_zip(zf, capture_dir, budget_bytes=DEFAULT_BUDGET_BYTES):
         item.pop("path", None)
         item.pop("file", None)
         out["assets"].append(item)
+    missing = summarize(out)["missing_raster_fallbacks"]
+    if missing:
+        raise ValueError(f"Required raster captures were not packed: {', '.join(str(r.get('id')) for r in missing)}")
     zf.writestr(MANIFEST_NAME, json.dumps(out, indent=2))
     return out

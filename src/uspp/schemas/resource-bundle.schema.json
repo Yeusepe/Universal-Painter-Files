@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:uspp:schema:resource-bundle:1.0",
+  "type": "object",
+  "required": ["schema_version", "kind", "status", "plan_id", "source", "provider", "resources", "features", "requested_resources", "copied_resources", "correspondence", "evaluation", "diagnostics"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "kind": {"const": "uspp-resource-bundle"},
+    "status": {"enum": ["success", "partial"]},
+    "plan_id": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "source": {"$ref": "urn:uspp:schema:export-plan:1.0#/$defs/source"},
+    "provider": {"type": "object", "required": ["id", "version", "policy", "evaluation"], "properties": {"id": {"const": "uspp-file-resolver"}, "evaluation": {"const": "not_performed"}, "policy": {"type": "object"}}},
+    "resources": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/resource"}},
+    "features": {"type": "array"}, "requested_resources": {"type": "integer", "minimum": 1},
+    "copied_resources": {"type": "integer", "minimum": 0},
+    "correspondence": {"const": "caller_asserted"}, "evaluation": {"const": "not_performed"},
+    "diagnostics": {"type": "array"}
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"},
+    "reference": {"type": "object", "required": ["id", "selection", "evidence"], "properties": {
+      "id": {"$ref": "#/$defs/id"}, "selection": {"$ref": "urn:uspp:schema:value-selection:1.0#/$defs/request"},
+      "evidence": {"type": "string", "minLength": 1, "maxLength": 4096, "pattern": "\\S"}, "kind": {"$ref": "#/$defs/id", "default": "opaque"}, "required": {"type": "boolean", "default": true},
+      "source": {"anyOf": [{"type": "null"}, {"$ref": "urn:uspp:schema:export-plan:1.0#/$defs/source"}]}
+    }, "additionalProperties": false},
+    "scope": {"type": "object", "required": ["references"], "properties": {"references": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/reference"}}}, "additionalProperties": false},
+    "fileMap": {"type": "object", "required": ["schema_version", "files"], "properties": {"schema_version": {"const": "1.0"}, "files": {"type": "object", "propertyNames": {"$ref": "#/$defs/id"}, "additionalProperties": {"type": "string", "minLength": 1, "not": {"pattern": "\u0000"}}}}, "additionalProperties": false},
+    "file": {"type": "object", "required": ["id", "size", "sha256"], "properties": {"id": {"$ref": "#/$defs/id"}, "size": {"type": "integer", "minimum": 0}, "sha256": {"$ref": "urn:uspp:schema:export-plan:1.0#/$defs/source/properties/sha256"}}, "additionalProperties": false},
+    "resource": {"type": "object", "required": ["id", "kind", "required", "evidence", "reference", "status", "file", "path"], "properties": {
+      "id": {"$ref": "#/$defs/id"}, "kind": {"$ref": "#/$defs/id"}, "required": {"type": "boolean"}, "evidence": {"type": "string"},
+      "reference": {"$ref": "urn:uspp:schema:value-selection:1.0#/$defs/value"},
+      "status": {"enum": ["available", "missing", "blocked"]},
+      "file": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/file"}]},
+      "path": {"type": ["string", "null"], "pattern": "^resources/resource-[a-z][a-z0-9_-]{0,63}\\.bin$"}
+    }, "additionalProperties": false, "allOf": [{"if": {"properties": {"status": {"const": "available"}}}, "then": {"properties": {"file": {"$ref": "#/$defs/file"}, "path": {"type": "string"}}}, "else": {"properties": {"file": {"type": "null"}, "path": {"type": "null"}}}}]}
+  }
+}

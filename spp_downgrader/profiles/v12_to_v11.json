@@ -49,6 +49,5 @@
     "Position": "GLMapBakerManager.Position",
     "Thickness": "GLMapBakerManager.ThicknessFromDetail"
   },
-  "schema_file": "v11_schema.json",
-  "defaults_file": "v11_defaults.json"
+  "schema_file": "v11_schema.json"
 }

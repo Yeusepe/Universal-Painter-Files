@@ -1,0 +1,181 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:uspp:schema:conversion-plan:1.0",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "kind",
+    "plan_id",
+    "source",
+    "target_painter",
+    "policies",
+    "evaluation",
+    "evaluation_sha256"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "kind": {
+      "const": "uspp-conversion-plan"
+    },
+    "plan_id": {
+      "$ref": "#/$defs/hash"
+    },
+    "evaluation_sha256": {
+      "$ref": "#/$defs/hash"
+    },
+    "target_painter": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]{0,4}(\\.[0-9]{1,5})?$"
+    },
+    "source": {
+      "type": "object",
+      "required": [
+        "format",
+        "sha256",
+        "size"
+      ],
+      "properties": {
+        "format": {
+          "enum": [
+            "uspp",
+            "spp"
+          ]
+        },
+        "sha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "policies": {
+      "type": "object",
+      "required": [
+        "archive",
+        "decode",
+        "backend"
+      ],
+      "properties": {
+        "archive": {
+          "$ref": "urn:uspp:schema:export-plan:1.0#/$defs/archivePolicy"
+        },
+        "decode": {
+          "$ref": "urn:uspp:schema:export-plan:1.0#/$defs/decodePolicy"
+        },
+        "backend": {
+          "$ref": "#/$defs/backendPolicy"
+        }
+      },
+      "additionalProperties": false
+    },
+    "evaluation": {
+      "type": "object",
+      "required": [
+        "analysis",
+        "losses",
+        "native_losses",
+        "diagnostics"
+      ],
+      "properties": {
+        "analysis": {
+          "type": "object",
+          "required": [
+            "direction",
+            "supported",
+            "source_version",
+            "target_version"
+          ],
+          "properties": {
+            "direction": {
+              "enum": [
+                "exact",
+                "native_upgrade",
+                "downgrade"
+              ]
+            },
+            "supported": {
+              "type": "boolean"
+            },
+            "source_version": {
+              "type": "string"
+            },
+            "target_version": {
+              "type": "string"
+            },
+            "lossy": {
+              "type": "boolean"
+            }
+          }
+        },
+        "losses": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "native_losses": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "diagnostics": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uspp:schema:inspection:1.0#/$defs/diagnostic"
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "backendPolicy": {
+      "type": "object",
+      "required": [
+        "max_milliseconds",
+        "max_output_bytes",
+        "max_result_bytes",
+        "max_temp_bytes",
+        "max_memory_bytes",
+        "max_image_pixels"
+      ],
+      "properties": {
+        "max_milliseconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_output_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_result_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_temp_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_memory_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_image_pixels": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

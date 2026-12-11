@@ -34,7 +34,10 @@ import os
 import json
 import struct
 import argparse
+import shutil
 import zipfile
+import itertools
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Dict, List, Any
 from pathlib import Path
@@ -65,6 +68,52 @@ from spp_ext_models import (
     HBOHeader, HBOV11BinaryHeader, ExtractedDataset, ExtractedGroup, SPPExtraction,
 )
 from spp_ext_decoder import HBODecoder
+from lib.output import atomic_output
+
+
+def _dataset_info(ds, member, decoded_member):
+    info = {name: value for name, value in vars(ds).items() if name not in ("data", "decoded")}
+    if hasattr(ds.hbo_header, "to_dict"):
+        info["hbo_header"] = ds.hbo_header.to_dict()
+    info.update(data_file=member, decoded_file=decoded_member if ds.decoded else None)
+    return info
+
+
+def _dataset_selections(dataset, chunk_bytes=1024**2):
+    """Yield C-order selections and block shapes for bounded reads or writes."""
+    if not dataset.shape:
+        yield (), ()
+        return
+    if not dataset.size:
+        return
+    axis, row_bytes = dataset.ndim - 1, dataset.dtype.itemsize
+    while axis > 0 and row_bytes * dataset.shape[axis] <= chunk_bytes:
+        row_bytes *= dataset.shape[axis]
+        axis -= 1
+    step = max(1, chunk_bytes // row_bytes)
+    trailing = (slice(None),) * (dataset.ndim - axis - 1)
+    for prefix in itertools.product(*(range(n) for n in dataset.shape[:axis])):
+        for start in range(0, dataset.shape[axis], step):
+            selection = prefix + (slice(start, start + step),) + trailing
+            block_shape = (min(step, dataset.shape[axis] - start),) + dataset.shape[axis + 1:]
+            yield selection, block_shape
+
+
+def _dataset_chunks(dataset, chunk_bytes=1024**2):
+    """Read C-order payload bytes without retaining a whole dataset."""
+    path = dataset.name or '<closed source>'
+    try:
+        if dataset.dtype.hasobject or dataset.shape is None:
+            raise ValueError("Variable-length/object and null datasets need a preservation codec")
+        for selection, block_shape in _dataset_selections(dataset, chunk_bytes):
+            if not block_shape:
+                scalar = np.empty((), dtype=dataset.dtype)
+                dataset.read_direct(scalar)
+                yield scalar.tobytes()
+            else:
+                yield dataset[selection].tobytes()
+    except Exception as exc:
+        raise ValueError(f"Failed to read native dataset {path.lstrip('/')}: {exc}") from exc
 
 
 # ============================================================================
@@ -93,24 +142,26 @@ class SPPExtractor:
         if self.verbose:
             print(f"  {message}")
 
-    def extract(self, decode_hbo: bool = False, skip_texture_cache: bool = False) -> SPPExtraction:
+    @contextmanager
+    def extract(self, decode_hbo: bool = False, skip_texture_cache: bool = False):
         """
         Extract all data from the SPP file.
 
         Args:
             decode_hbo: If True, attempt to decode HBO streams to JSON
-            skip_texture_cache: If True, don't read the SVT texture-cache datasets.
-                They are the bulk of a big project's bytes and are stripped on every
-                rebuild anyway (Painter recomputes them on open), so packing them into
-                the .uspp is pure wasted I/O/CPU/size.
+            skip_texture_cache: Explicitly omit computed texture-cache datasets.
+                Exact reconstruction requires retaining them.
 
-        Returns:
-            SPPExtraction containing all extracted data
+        Yields:
+            SPPExtraction with live dataset handles. Finish writing inside the
+            context; leaving it closes the native source. Optional HBO decoding
+            materializes only the requested streams and decoded views.
         """
         groups: Dict[str, ExtractedGroup] = {}
         datasets: Dict[str, ExtractedDataset] = {}
         hdf5_structure: Dict[str, Any] = {}
         metadata: Dict[str, Any] = {}
+        self.errors = []
 
         print(f"Opening: {self.spp_path}")
 
@@ -119,11 +170,13 @@ class SPPExtractor:
             metadata['hdf5_version'] = h5py.version.hdf5_version
             metadata['h5py_version'] = h5py.version.version
 
+            # Reject unsupported links before dereferencing any dataset.
+            hdf5_structure = self._build_structure_tree(f)
+
             # Detect file version from projectsettings.ini if present
             if 'projectsettings.ini' in f:
                 try:
-                    settings_data = bytes(f['projectsettings.ini'][()])
-                    version_info = _parse_project_settings(settings_data)
+                    version_info = _parse_project_settings(_dataset_chunks(f['projectsettings.ini']))
                     if version_info:
                         metadata['version_info'] = version_info
                         version = _painter_version(version_info)
@@ -132,16 +185,13 @@ class SPPExtractor:
                 except Exception:
                     pass
 
-            # Recursively traverse the file
-            hdf5_structure = self._build_structure_tree(f)
-
             # Extract all items
             def visitor(name: str, obj):
                 if isinstance(obj, h5py.Group):
                     self._extract_group(name, obj, groups)
                 elif isinstance(obj, h5py.Dataset):
                     if skip_texture_cache and name.startswith('texture-cache'):
-                        return  # stripped on rebuild anyway -- don't read it into RAM
+                        return
                     self._extract_dataset(name, obj, datasets, decode_hbo)
 
             # Handle root attributes
@@ -156,21 +206,23 @@ class SPPExtractor:
             # Visit all items
             f.visititems(visitor)
 
-        # Build extraction result
-        extraction = SPPExtraction(
-            source_file=str(self.spp_path),
-            extraction_time=datetime.now().isoformat(),
-            hdf5_structure=hdf5_structure,
-            groups=groups,
-            datasets=datasets,
-            metadata=metadata,
-            errors=self.errors
-        )
+            # Build extraction result
+            extraction = SPPExtraction(
+                source_file=str(self.spp_path),
+                extraction_time=datetime.now().isoformat(),
+                hdf5_structure=hdf5_structure,
+                groups=groups,
+                datasets=datasets,
+                metadata=metadata,
+                errors=self.errors
+            )
 
-        return extraction
+            yield extraction
 
-    def _build_structure_tree(self, group: h5py.Group, path: str = "") -> Dict[str, Any]:
+    def _build_structure_tree(self, group: h5py.Group, path: str = "", seen=None) -> Dict[str, Any]:
         """Build a tree representation of the HDF5 structure."""
+        if seen is None:
+            seen = {h5py.h5o.get_info(group.id).addr}
         tree = {
             'type': 'group',
             'path': path or '/',
@@ -178,11 +230,18 @@ class SPPExtractor:
             'children': {}
         }
 
-        for name, item in group.items():
+        for name in group:
             child_path = f"{path}/{name}" if path else name
+            if not isinstance(group.get(name, getlink=True), h5py.HardLink):
+                raise ValueError(f"Unsupported native link: {child_path}")
+            item = group[name]
+            address = h5py.h5o.get_info(item.id).addr
+            if address in seen:
+                raise ValueError(f"Unsupported aliased or cyclic native link: {child_path}")
+            seen.add(address)
 
             if isinstance(item, h5py.Group):
-                tree['children'][name] = self._build_structure_tree(item, child_path)
+                tree['children'][name] = self._build_structure_tree(item, child_path, seen)
             elif isinstance(item, h5py.Dataset):
                 tree['children'][name] = {
                     'type': 'dataset',
@@ -195,24 +254,6 @@ class SPPExtractor:
 
         return tree
 
-    def _extract_attributes(self, obj) -> Dict[str, Any]:
-        """Extract attributes from an HDF5 object."""
-        attrs = {}
-        for key in obj.attrs.keys():
-            value = obj.attrs[key]
-            # Convert numpy types to Python types for JSON serialization
-            if hasattr(value, 'tolist'):
-                value = value.tolist()
-            elif hasattr(value, 'item'):
-                value = value.item()
-            elif isinstance(value, bytes):
-                try:
-                    value = value.decode('utf-8')
-                except:
-                    value = value.hex()
-            attrs[key] = value
-        return attrs
-
     def _extract_attributes_with_dtypes(self, obj) -> tuple[Dict[str, Any], Dict[str, str], Dict[str, int]]:
         """Extract attributes and capture their numpy dtype strings and byte orders."""
         attrs: Dict[str, Any] = {}
@@ -220,6 +261,8 @@ class SPPExtractor:
         orders: Dict[str, int] = {}
         for key in obj.attrs.keys():
             value = obj.attrs[key]
+            if np.asarray(value).dtype.kind == 'f' and not np.isfinite(value).all():
+                raise ValueError(f"Unsupported non-finite native attribute: {obj.name}:{key}")
             if hasattr(value, "dtype"):
                 try:
                     dtypes[key] = str(value.dtype)
@@ -272,10 +315,13 @@ class SPPExtractor:
         if creation_props:
             creation_props = {k: self._json_safe(v) for k, v in creation_props.items()}
 
+        attributes, attribute_dtypes, attribute_orders = self._extract_attributes_with_dtypes(obj)
         groups[path] = ExtractedGroup(
             path=path,
             creation_props=creation_props,
-            attributes=self._extract_attributes(obj),
+            attributes=attributes,
+            attributes_dtypes=attribute_dtypes,
+            attributes_orders=attribute_orders,
             datasets=[name for name, item in obj.items() if isinstance(item, h5py.Dataset)],
             subgroups=[name for name, item in obj.items() if isinstance(item, h5py.Group)]
         )
@@ -286,12 +332,7 @@ class SPPExtractor:
         """Extract a dataset and its data."""
         self.log(f"Dataset: {path} ({obj.dtype}, {obj.size} elements)")
 
-        # Read raw data
-        try:
-            raw_data = bytes(obj[()])
-        except Exception as e:
-            self.errors.append(f"Failed to read {path}: {e}")
-            raw_data = b''
+        raw_data = next(_dataset_chunks(obj, 12), b'')[:12]
 
         # Check if this is an HBO stream
         hbo_header = None
@@ -316,7 +357,7 @@ class SPPExtractor:
                     # Optionally decode HBO
                     if decode_hbo:
                         try:
-                            decoder = HBODecoder(raw_data)
+                            decoder = HBODecoder(b''.join(_dataset_chunks(obj)))
                             decoded = decoder.decode()
                             # Mark as lossy unless fully decoded
                             decoded['_lossy'] = True
@@ -380,14 +421,14 @@ class SPPExtractor:
 
         datasets[path] = ExtractedDataset(
             path=path,
-            size=len(raw_data),
+            size=int(obj.nbytes),
             dtype=str(obj.dtype),
             is_hbo=is_hbo,
             hbo_header=hbo_header,
             attributes=attrs,
             attributes_dtypes=attrs_dtypes,
             attributes_orders=attrs_orders,
-            data=raw_data,
+            data=obj,
             decoded=decoded,
             creation_props=creation_props
         )
@@ -418,7 +459,8 @@ class SPPExtractor:
 
         # Level 1: the payload is mostly already-compressed binary, so level-6 deflate
         # burns CPU for little gain. Level 1 is several times faster at near-identical size.
-        with zipfile.ZipFile(str(output_path), 'w', zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+        with atomic_output(self.spp_path, output_path) as temporary, \
+                zipfile.ZipFile(temporary, 'w', zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
             # Write metadata
             manifest = {
                 'version': '1.0',
@@ -430,68 +472,53 @@ class SPPExtractor:
             }
             if extra_manifest:
                 manifest.update(extra_manifest)
-            zf.writestr('manifest.json', json.dumps(manifest, indent=2))
+            zf.writestr('manifest.json', json.dumps(manifest, indent=2, allow_nan=False))
 
             # Write HDF5 structure
-            zf.writestr('structure.json', json.dumps(extraction.hdf5_structure, indent=2))
+            zf.writestr('structure.json', json.dumps(extraction.hdf5_structure, indent=2, allow_nan=False))
 
             # Write metadata
-            zf.writestr('metadata.json', json.dumps(extraction.metadata, indent=2))
+            zf.writestr('metadata.json', json.dumps(extraction.metadata, indent=2, allow_nan=False))
 
             # Write group info
             groups_info = {path: {
                 'path': g.path,
                 'attributes': g.attributes,
+                'attributes_dtypes': g.attributes_dtypes,
+                'attributes_orders': g.attributes_orders,
                 'creation_props': g.creation_props,
                 'datasets': g.datasets,
                 'subgroups': g.subgroups
             } for path, g in extraction.groups.items()}
-            zf.writestr('groups.json', json.dumps(groups_info, indent=2))
+            zf.writestr('groups.json', json.dumps(groups_info, indent=2, allow_nan=False))
 
             # Write dataset info and data
             datasets_info = {}
             _n = max(1, len(extraction.datasets))
             for _i, (path, ds) in enumerate(extraction.datasets.items()):
                 emit_progress(0.10 + 0.88 * (_i / _n), "Compressing  %s" % path.rsplit('/', 1)[-1])
-                # Create safe filename
-                safe_path = path.replace('/', '_').replace('\\', '_')
+                # Native paths are identifiers; explicit references avoid flattening aliases.
+                safe_path = f'{_i:08d}'
 
-                datasets_info[path] = {
-                    'path': ds.path,
-                    'size': ds.size,
-                    'dtype': ds.dtype,
-                    'is_hbo': ds.is_hbo,
-                    'hbo_header': ds.hbo_header.to_dict() if hasattr(ds.hbo_header, 'to_dict') else ds.hbo_header,
-                    'attributes': ds.attributes,
-                    'attributes_dtypes': ds.attributes_dtypes,
-                    'attributes_orders': ds.attributes_orders,
-                    'creation_props': ds.creation_props,
-                    'data_file': f'data/{safe_path}.bin',
-                    'decoded_file': f'decoded/{safe_path}.json' if ds.decoded else None
-                }
+                datasets_info[path] = _dataset_info(
+                    ds, f'data/{safe_path}.bin', f'decoded/{safe_path}.json')
 
                 # Write raw data
-                zf.writestr(f'data/{safe_path}.bin', ds.data)
+                with zf.open(f'data/{safe_path}.bin', 'w', force_zip64=ds.size >= zipfile.ZIP64_LIMIT) as payload:
+                    for chunk in _dataset_chunks(ds.data):
+                        payload.write(chunk)
 
                 # Write decoded data if available
                 if ds.decoded:
                     zf.writestr(f'decoded/{safe_path}.json',
-                               json.dumps(ds.decoded, indent=2, default=str))
+                               json.dumps(ds.decoded, indent=2, default=str, allow_nan=False))
 
-            zf.writestr('datasets.json', json.dumps(datasets_info, indent=2))
-            try:
-                from lib.raster_manifest import add_capture_dir_to_zip
-                kwargs = {}
-                if raster_budget_bytes is not None:
-                    kwargs["budget_bytes"] = int(raster_budget_bytes)
-                add_capture_dir_to_zip(zf, raster_capture_dir, **kwargs)
-            except Exception as e:
-                zf.writestr('raster/manifest.json', json.dumps({
-                    "version": 1,
-                    "requests": [],
-                    "assets": [],
-                    "warnings": [f"could not attach raster capture: {e}"],
-                }, indent=2))
+            zf.writestr('datasets.json', json.dumps(datasets_info, indent=2, allow_nan=False))
+            from lib.raster_manifest import add_capture_dir_to_zip
+            kwargs = {}
+            if raster_budget_bytes is not None:
+                kwargs["budget_bytes"] = int(raster_budget_bytes)
+            add_capture_dir_to_zip(zf, raster_capture_dir, **kwargs)
 
         print(f"  Created USPP archive: {output_path}")
         print(f"  Datasets: {len(extraction.datasets)}")
@@ -511,6 +538,8 @@ class SPPExtractor:
             'groups': {path: {
                 'path': g.path,
                 'attributes': g.attributes,
+                'attributes_dtypes': g.attributes_dtypes,
+                'attributes_orders': g.attributes_orders,
                 'creation_props': g.creation_props,
                 'datasets': g.datasets,
                 'subgroups': g.subgroups
@@ -529,65 +558,55 @@ class SPPExtractor:
             'errors': extraction.errors
         }
 
-        with open(output_path, 'w', encoding='utf-8') as f:
-            json.dump(result, f, indent=2, default=str)
+        with atomic_output(self.spp_path, output_path) as temporary, \
+                temporary.open('w', encoding='utf-8') as f:
+            json.dump(result, f, indent=2, default=str, allow_nan=False)
 
         print(f"Saved JSON to: {output_path}")
 
     def save_raw(self, extraction: SPPExtraction, output_dir: str):
-        """Save extraction as raw files in a directory."""
+        """Export raw bytes with explicit path references in datasets.json.
+
+        Numeric payload names keep every native identifier representable without
+        interpreting it as a destination-platform filesystem path.
+        """
         output_dir = Path(output_dir)
-        output_dir.mkdir(parents=True, exist_ok=True)
+        output_dir.mkdir(parents=True)
 
         print(f"Saving to directory: {output_dir}")
 
-        # Create directory structure matching HDF5
-        for path, group in extraction.groups.items():
-            group_dir = output_dir / path
-            group_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            datasets_info = {}
+            for index, (path, ds) in enumerate(extraction.datasets.items()):
+                member = f"data/{index:08d}.bin"
+                decoded_member = f"decoded/{index:08d}.json"
+                datasets_info[path] = _dataset_info(ds, member, decoded_member)
+                destination = output_dir / member
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with destination.open('wb') as payload:
+                    for chunk in _dataset_chunks(ds.data):
+                        payload.write(chunk)
+                if ds.decoded:
+                    destination = output_dir / decoded_member
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    destination.write_text(json.dumps(ds.decoded, indent=2, default=str, allow_nan=False), encoding="utf-8")
 
-            # Write group attributes
-            if group.attributes:
-                attrs_file = group_dir / '_attributes.json'
-                with open(attrs_file, 'w', encoding='utf-8') as f:
-                    json.dump(group.attributes, f, indent=2)
-
-        # Write datasets
-        for path, ds in extraction.datasets.items():
-            ds_path = output_dir / path
-            ds_path.parent.mkdir(parents=True, exist_ok=True)
-
-            # Write raw data
-            with open(ds_path, 'wb') as f:
-                f.write(ds.data)
-
-            # Write metadata
-            meta_path = Path(str(ds_path) + '.meta.json')
-            meta = {
-                'size': ds.size,
-                'dtype': ds.dtype,
-                'is_hbo': ds.is_hbo,
-                'hbo_header': ds.hbo_header.to_dict() if ds.hbo_header else None,
-                'attributes': ds.attributes
+            documents = {
+                "manifest.json": {
+                    "source_file": extraction.source_file,
+                    "extraction_time": extraction.extraction_time,
+                    "errors": extraction.errors,
+                },
+                "metadata.json": extraction.metadata,
+                "structure.json": extraction.hdf5_structure,
+                "groups.json": {path: vars(group) for path, group in extraction.groups.items()},
+                "datasets.json": datasets_info,
             }
-            with open(meta_path, 'w', encoding='utf-8') as f:
-                json.dump(meta, f, indent=2)
-
-            # Write decoded data
-            if ds.decoded:
-                decoded_path = Path(str(ds_path) + '.decoded.json')
-                with open(decoded_path, 'w', encoding='utf-8') as f:
-                    json.dump(ds.decoded, f, indent=2, default=str)
-
-        # Write manifest
-        manifest = {
-            'source_file': extraction.source_file,
-            'extraction_time': extraction.extraction_time,
-            'metadata': extraction.metadata,
-            'errors': extraction.errors
-        }
-        with open(output_dir / 'manifest.json', 'w', encoding='utf-8') as f:
-            json.dump(manifest, f, indent=2)
+            for name, document in documents.items():
+                (output_dir / name).write_text(json.dumps(document, indent=2, allow_nan=False), encoding="utf-8")
+        except BaseException:
+            shutil.rmtree(output_dir)
+            raise
 
         print(f"  Datasets: {len(extraction.datasets)}")
         print(f"  Groups: {len(extraction.groups)}")
@@ -614,20 +633,19 @@ def analyze_spp(spp_path: str, verbose: bool = False) -> Dict[str, Any]:
     with h5py.File(spp_path, 'r') as f:
         # Check for projectsettings.ini
         if 'projectsettings.ini' in f:
-            settings_data = bytes(f['projectsettings.ini'][()])
-            analysis['version_info'] = _parse_project_settings(settings_data)
+            analysis['version_info'] = _parse_project_settings(_dataset_chunks(f['projectsettings.ini']))
 
         # Analyze all datasets
         def visitor(name: str, obj):
             if isinstance(obj, h5py.Dataset):
                 if obj.dtype == np.uint8:
-                    data = bytes(obj[()])
+                    data = next(_dataset_chunks(obj, 12), b'')[:12]
                     if len(data) >= 4:
                         magic = struct.unpack('<I', data[:4])[0]
                         if magic == BINARY_MAGIC_V11:
                             analysis['hbo_datasets'].append({
                                 'path': name,
-                                'size': len(data),
+                                'size': int(obj.nbytes),
                                 'format': 'v11_binary',
                                 'data_version': None
                             })
@@ -636,7 +654,7 @@ def analyze_spp(spp_path: str, verbose: bool = False) -> Dict[str, Any]:
                             if header:
                                 analysis['hbo_datasets'].append({
                                     'path': name,
-                                    'size': len(data),
+                                    'size': int(obj.nbytes),
                                     'format': header.format_version,
                                     'data_version': header.data_version
                                 })
@@ -646,8 +664,8 @@ def analyze_spp(spp_path: str, verbose: bool = False) -> Dict[str, Any]:
     return analysis
 
 
-def _parse_project_settings(data: bytes) -> Dict[str, Any]:
-    """Parse version info from projectsettings.ini dataset."""
+def _parse_project_settings(data) -> Dict[str, Any]:
+    """Find version records in bytes or bounded native payload chunks."""
     result = {}
 
     # Look for version fields in UTF-16 encoded data
@@ -660,10 +678,20 @@ def _parse_project_settings(data: bytes) -> Dict[str, Any]:
         '.versionAtLastSave/patch',
     ]
 
-    for field_name in fields:
-        offset = _version_value_offset(data, field_name)
-        if offset >= 0:
-            result[field_name] = struct.unpack_from('>I', data, offset)[0]
+    if isinstance(data, (bytes, bytearray)):
+        data = (data,)
+    overlap = max(len(name.lstrip('.').encode('utf-16-be')) for name in fields) + 12
+    tail = b''
+    for chunk in data:
+        block = tail + chunk
+        for field_name in fields:
+            if field_name not in result:
+                offset = _version_value_offset(block, field_name)
+                if offset >= 0:
+                    result[field_name] = struct.unpack_from('>I', block, offset)[0]
+        if len(result) == len(fields):
+            break
+        tail = block[-overlap:]
 
     return result
 
@@ -766,48 +794,48 @@ def main():
     extractor = SPPExtractor(args.input_file, verbose=args.verbose)
 
     # Perform extraction
-    extraction = extractor.extract(decode_hbo=args.decode_hbo)
+    with extractor.extract(decode_hbo=args.decode_hbo) as extraction:
 
-    # Print summary
-    print("\nExtraction summary:")
-    print(f"  Datasets: {len(extraction.datasets)}")
-    print(f"  Groups: {len(extraction.groups)}")
-    print(f"  HBO streams: {sum(1 for ds in extraction.datasets.values() if ds.is_hbo)}")
+        # Print summary
+        print("\nExtraction summary:")
+        print(f"  Datasets: {len(extraction.datasets)}")
+        print(f"  Groups: {len(extraction.groups)}")
+        print(f"  HBO streams: {sum(1 for ds in extraction.datasets.values() if ds.is_hbo)}")
 
-    if extraction.errors:
-        print(f"  Errors: {len(extraction.errors)}")
-        for err in extraction.errors[:5]:
-            print(f"    - {err}")
+        if extraction.errors:
+            print(f"  Errors: {len(extraction.errors)}")
+            for err in extraction.errors[:5]:
+                print(f"    - {err}")
 
-    # Handle dry run
-    if args.dry_run:
-        print("\n[DRY RUN] No files written")
-        sys.exit(0)
+        # Handle dry run
+        if args.dry_run:
+            print("\n[DRY RUN] No files written")
+            sys.exit(0)
 
-    # Determine output path
-    if args.output_path:
-        output_path = args.output_path
-    else:
-        base_name = Path(args.input_file).stem
-        if args.output_format == 'uspp':
-            output_path = f"{base_name}.uspp"
-        elif args.output_format == 'json':
-            output_path = f"{base_name}_extraction.json"
+        # Determine output path
+        if args.output_path:
+            output_path = args.output_path
         else:
-            output_path = f"{base_name}_extracted"
+            base_name = Path(args.input_file).stem
+            if args.output_format == 'uspp':
+                output_path = f"{base_name}.uspp"
+            elif args.output_format == 'json':
+                output_path = f"{base_name}_extraction.json"
+            else:
+                output_path = f"{base_name}_extracted"
 
-    # Save output
-    print()
-    if args.output_format == 'uspp':
-        extractor.save_as_uspp(extraction, output_path)
-    elif args.output_format == 'json':
-        extractor.save_as_json(extraction, output_path)
-    else:
-        extractor.save_raw(extraction, output_path)
+        # Save output
+        print()
+        if args.output_format == 'uspp':
+            extractor.save_as_uspp(extraction, output_path)
+        elif args.output_format == 'json':
+            extractor.save_as_json(extraction, output_path)
+        else:
+            extractor.save_raw(extraction, output_path)
 
-    print(f"\n{'=' * 60}")
-    print("Extraction complete!")
-    print(f"{'=' * 60}")
+        print(f"\n{'=' * 60}")
+        print("Extraction complete!")
+        print(f"{'=' * 60}")
 
 
 if __name__ == '__main__':

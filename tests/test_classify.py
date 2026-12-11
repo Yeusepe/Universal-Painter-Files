@@ -44,9 +44,7 @@ class ClassifyTests(unittest.TestCase):
     def make(self, **kw):
         base = dict(
             schema={"DataActionFill": ["sources"], "DataLayerColor": ["actions", "maskActions"]},
-            target_members=frozenset({"DataActionFill", "DataLayerColor", "DataStackActions",
-                                      "DataSourceBitmap", "DataBlending"}),
-            blacklist=["DataBloomParametersV2"],
+            blacklist=["DataBloomParametersV2", "DataActionFilterNewGizmo", "DataActionGeneratorNew"],
             type_rename={"DataBrushStamp": "DataBrush"},
         )
         base.update(kw)
@@ -81,12 +79,12 @@ class ClassifyTests(unittest.TestCase):
         c = self.make(blacklist=["DataActionFill"])
         self.assertEqual(c.classify(node("DataActionFill"), substack=clf.CONTENT).action, clf.BAKE)
 
-    def test_member_filter_disabled_keeps_unknown(self):
-        c = self.make(target_members=None, schema={})
+    def test_unknown_types_are_preserved_without_explicit_removal(self):
+        c = self.make(schema={})
         self.assertEqual(c.classify(node("DataActionTotallyUnknown")).action, clf.KEEP)
 
-    def test_strict_unknown_appearance_bakes_without_member_filter(self):
-        c = self.make(target_members=None, schema={}, unknown_appearance_unsupported=True)
+    def test_strict_unknown_appearance_bakes(self):
+        c = self.make(schema={}, unknown_appearance_unsupported=True)
         self.assertEqual(c.classify(node("DataActionTotallyUnknown"), substack=clf.CONTENT).action, clf.BAKE)
 
 

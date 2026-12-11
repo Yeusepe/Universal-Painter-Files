@@ -95,11 +95,25 @@ If the `.uspp` was authored in an older version than the one you are running,
 the converter rebuilds the stored project and lets Painter perform its normal
 native upgrade when opening it.
 
+The plugin reads the running application revision from its available Python or
+JavaScript API. It does not infer a release from installation folder names; if
+neither API can report a revision, target selection remains unavailable.
+
+Converter dialogs use Qt's standard progress control with a Cancel button.
+Each converter operation defaults to two minutes; Python helper callers can
+pass `timeout_ms` for longer work. Cancellation, timeout and early dialog exit
+stop the owned converter and report failure. Termination cleanup waits at most
+five seconds; an unusually unresponsive native process object is retained until
+it finishes so Painter can continue safely. Standard output and diagnostics stay
+separate, including UTF-8 characters split across process notifications.
+
 ### Plugin settings and updates
 
 Choose **Universal > Check for Updates...** to check the public GitHub Releases
 page manually. If a newer release is available, the plugin asks before
 downloading or installing anything.
+Failed updates remove their temporary downloads. If installation and rollback
+both fail, the reported recovery backup is retained.
 
 The plugin also checks automatically once per day after startup. Automatic
 checks only show a prompt; Universal SPP never installs silently. The prompt can
@@ -109,11 +123,31 @@ automatic update checks.
 Choose **Universal > Plugin Settings...** to configure rasterization:
 
 - Enable or disable raster fallback capture when saving.
-- Match the source channel bit depth or force 8-bit/16-bit content captures.
+- Preserve a reported 8-bit/16-bit source channel or explicitly select 8-bit/16-bit content conversion.
 - Use transparent or infinite capture padding.
 - Set the raster asset budget stored in each `.uspp`.
 - Set how long Painter may evaluate temporary mask channels.
 - Keep or discard failed capture diagnostics.
+
+Capture uses the host export API without patching Painter's executable or live
+instructions. A host-rejected operation, including an unavailable UV-tile scope,
+stops the capture rather than bypassing the application. Numbered tiles actually
+emitted by the host are still collected.
+
+Source depth must be reported as 8 or 16 bits in source mode. Unknown/32-bit formats
+require an explicit output-depth choice; masks request 8 bits. Assets record the
+requested depth, and capture plans label visual fidelity unverified. Real image
+precision and appearance still require inspecting the emitted files in Painter.
+
+Masked group effects use a full-stack channel fallback, with the resulting loss
+of editability reported in the plan. The former separately masked composite
+rewrite is removed. Old `effect_overlay` captures need a new full-stack capture
+plan for conversion; their original archived bytes remain available.
+
+Temporary channels are recorded as they are added and removed after capture or
+preparation failure. Failed cleanup retains the recovery record at the reported
+path even when failed-capture diagnostics are disabled. Missing capture files or
+an insufficient raster budget stop packing and preserve any previous output.
 
 The same dialog also configures updates:
 
@@ -122,6 +156,25 @@ The same dialog also configures updates:
 - Clear a skipped version.
 - See when updates were last checked.
 - Open the releases page.
+
+Release checks and ZIP downloads use the host's asynchronous Qt networking, so
+network waits keep the UI responsive. Checks have a 10-second request deadline;
+downloads have 120 seconds, including redirects. Results wait for an active
+conversion to finish before prompting. Closing or reloading the plugin aborts
+pending requests, drops queued prompts and removes incomplete downloads.
+Preferences are read again when results are delivered, preserving settings changed
+during the request. The update feature loads the host's QtNetwork module when
+requested; HTTPS uses its TLS backend. Local checksum
+verification and installation still run on the UI thread after downloading.
+
+Downloads must match the SHA-256 digest published for the selected GitHub asset.
+Release-note hashes and checksum lists are not used. Releases without an asset
+digest cannot be installed automatically.
+
+Release ordering uses the bundled `packaging.version` module. Copy the complete
+plugin folder, including `lib/_vendor/`; Painter needs no separate package
+installation. Prereleases sort before their final release and are offered only
+when enabled in settings.
 
 When an update is installed, restart Substance 3D Painter to finish using the
 new plugin files. Reloading the plugins folder may work, but a restart is the
@@ -136,7 +189,7 @@ process code.
 | --- | --- |
 | [`__init__.py`](__init__.py) | Painter plugin entry point. Creates menus, actions, event hooks, open/save handlers, temp file paths, and cache cleanup. |
 | [`lib/runner.py`](lib/runner.py) | Finds and runs `uspp_tool.exe` or `USPP_TOOL`. Streams progress, captures errors, and never uses shell splitting. |
-| [`lib/version.py`](lib/version.py) | Detects the running Painter version from the Painter API when available, then falls back to parsing the install path. |
+| [`lib/version.py`](lib/version.py) | Detects the running Painter revision through its Python or JavaScript API. |
 | [`lib/dialogs.py`](lib/dialogs.py) | Qt dialogs for file picking, errors, info messages, and lossy conversion confirmation. |
 | [`lib/progress.py`](lib/progress.py) | Progress dialog wrapper around the long-running converter calls. |
 | [`lib/updater.py`](lib/updater.py) | Headless updater logic for settings, GitHub release parsing, ZIP validation, checksum checks, installation, and rollback. |

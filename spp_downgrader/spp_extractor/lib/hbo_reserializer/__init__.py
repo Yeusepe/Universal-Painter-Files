@@ -5,7 +5,7 @@ surface is unchanged -- `from lib.hbo_reserializer import HBOSerializer` still w
 `lib.hbo_reserializer.runtime` holds the profile-derived state. uspp_tool reloads this
 package per target, which re-runs runtime.bind() below to pick up the new active profile.
 
-Submodules: runtime (state), models (MemberDef/ObjectDef + size loader), serializer
+Submodules: runtime (state), models (primitive-size loader), serializer
 (class attrs, __init__, transcode orchestration) composing the mixins _readers,
 _write_inline, _write_registry, _transforms, _schema, _helpers.
 """

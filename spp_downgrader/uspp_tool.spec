@@ -11,7 +11,7 @@ ROOT = os.path.abspath(os.getcwd())          # run from spp_downgrader/
 PROFILES = os.path.join(ROOT, "profiles")
 LIB = os.path.join(ROOT, "spp_extractor", "lib")
 
-# All json data flattened into the bundle's profiles/ dir (schemas, defaults, baking
+# All json data flattened into the bundle's profiles/ dir (schemas, baking
 # schema, primitive sizes, profiles, decisions, lossiness messages).
 datas = [
     (os.path.join(PROFILES, "*.json"), "profiles"),
@@ -20,9 +20,9 @@ datas = [
     (os.path.join(LIB, "v10_baking_schema.json"), "profiles"),
     (os.path.join(ROOT, "lossiness_messages.json"), "profiles"),
 ]
-# auto-generated per-version schemas/defaults (v8.1_schema.json, v9_defaults.json, ...)
+# Observed per-version schemas, not sampled project-value defaults.
 for fn in os.listdir(LIB):
-    if fn.endswith(("_schema.json", "_defaults.json")):
+    if fn.endswith("_schema.json"):
         datas.append((os.path.join(LIB, fn), "profiles"))
 
 # h5py's HDF5 runtime DLLs (the top packaging risk — collect explicitly).
@@ -34,11 +34,11 @@ a = Analysis(
     binaries=binaries,
     datas=datas,
     hiddenimports=["h5py", "h5py.defs", "h5py.utils", "h5py._proxy", "h5py.h5ac",
-                   "numpy", "mmh3", "yaml", "lz4", "lz4.block", "lz4._version",
+                   "numpy", "mmh3", "lz4", "lz4.block", "lz4._version",
                    "pyspng", "pyspng._pyspng_c",
                    "lib.migration_profile", "lib.hbo_decode",
-                   "lib.lossiness", "lib.shader_compat", "lib.raster_manifest", "lib.config_manager", "lib.type_code_mapper",
-                   "lib.hbo_parser", "lib.dict_remover", "hbo_encoder", "spp_builder",
+                   "lib.lossiness", "lib.shader_compat", "lib.raster_manifest", "lib.type_code_mapper",
+                   "lib.hbo_parser", "spp_builder",
                    "spp_extractor", "spp_ext_models", "spp_ext_decoder",
                    # hbo_reserializer is now a package; list its submodules explicitly.
                    "lib.hbo_reserializer", "lib.hbo_reserializer.runtime",

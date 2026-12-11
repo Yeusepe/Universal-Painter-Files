@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:uspp:schema:inspection:1.0",
+  "type": "object",
+  "required": ["schema_version", "kind", "manifest", "capabilities", "members", "validation", "status", "diagnostics", "binary_data", "decoded_data", "reference_base", "coverage"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "kind": {"const": "uspp-inspection"},
+    "manifest": {"type": "object"},
+    "capabilities": {"type": "array", "items": {"type": "string"}},
+    "members": {"type": "array", "items": {
+      "type": "object", "required": ["name", "size", "compressed_size", "is_directory"],
+      "properties": {"name": {"type": "string"}, "size": {"type": "integer", "minimum": 0}, "compressed_size": {"type": "integer", "minimum": 0}, "is_directory": {"type": "boolean"}}
+    }},
+    "validation": {"$ref": "#/$defs/validation"},
+    "status": {"enum": ["valid", "invalid", "unsupported", "partial"]},
+    "diagnostics": {"type": "array", "items": {"$ref": "#/$defs/diagnostic"}},
+    "binary_data": {"enum": ["references", "embedded_values"]},
+    "decoded_data": {"enum": ["not_requested", "complete", "partial", "unsupported"]},
+    "decoded_streams": {"type": "array", "items": {"$ref": "urn:uspp:schema:decoded-stream:1.0"}},
+    "data_export": {"type": "object", "required": ["source_archive", "datasets"], "properties": {
+      "native_source": {"type": "object", "required": ["path", "original_name", "sha256", "size"], "properties": {
+        "path": {"const": "source.spp"}, "original_name": {"type": "string"},
+        "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "size": {"type": "integer", "minimum": 0}
+      }},
+      "source_archive": {"type": "object", "required": ["path", "sha256", "size"], "properties": {
+        "path": {"const": "source.uspp"}, "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "size": {"type": "integer", "minimum": 0}
+      }},
+      "datasets": {"type": "array", "items": {"type": "object", "required": ["dataset", "member", "status", "path"], "properties": {
+        "dataset": {"type": "string"}, "member": {"type": ["string", "null"]},
+        "status": {"enum": ["decoded", "not_hbo", "invalid", "unsupported", "limited"]},
+        "path": {"type": ["string", "null"], "pattern": "^decoded/dataset-[0-9]+\\.json$"}
+      }}}
+    }},
+    "reference_base": {"const": "source_archive_members"},
+    "coverage": {"type": "object", "required": ["preserved_bytes", "semantic_model", "rendered_equivalence"], "properties": {
+      "preserved_bytes": {"type": "string"}, "semantic_model": {"const": false}, "rendered_equivalence": {"const": "not_evaluated"}
+    }},
+    "datasets": {"type": "array", "items": {"type": "object", "required": ["path", "data_file", "size", "metadata"], "properties": {
+      "path": {"type": "string"}, "data_file": {"type": ["string", "null"]}, "size": {"type": ["integer", "null"], "minimum": 0}, "metadata": {"type": "object"}
+    }}},
+    "rasters": {"type": "array", "items": {"type": "object"}},
+    "documents": {"type": "object"}
+  },
+  "$defs": {
+    "diagnostic": {"type": "object", "required": ["code", "message", "severity", "category"], "properties": {
+      "code": {"type": "string"}, "message": {"type": "string"}, "severity": {"enum": ["error", "warning", "info"]}, "category": {"type": "string"}, "member": {"type": ["string", "null"]}, "dataset": {"type": ["string", "null"]}, "offset": {"type": ["integer", "null"], "minimum": 0}
+    }},
+    "validation": {"type": "object", "required": ["status", "valid", "checked", "verified_members", "verified_hashes", "diagnostics"], "properties": {
+      "status": {"enum": ["valid", "invalid", "unsupported"]}, "valid": {"type": "boolean"}, "checked": {"type": "array", "items": {"type": "string"}}, "verified_members": {"type": "integer", "minimum": 0}, "verified_hashes": {"type": "integer", "minimum": 0}, "diagnostics": {"type": "array", "items": {"$ref": "#/$defs/diagnostic"}}
+    }}
+  }
+}

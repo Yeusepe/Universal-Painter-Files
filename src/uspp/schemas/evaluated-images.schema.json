@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:uspp:schema:evaluated-images:1.0",
+  "type": "object",
+  "required": ["schema_version", "kind", "status", "source", "scope", "graph", "producer", "images", "coverage"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "kind": {"const": "uspp-evaluated-images"},
+    "status": {"enum": ["complete", "partial"]},
+    "source": {"$ref": "urn:uspp:schema:export-plan:1.0#/$defs/source"},
+    "scope": {"$ref": "urn:uspp:schema:export-plan:1.0#/$defs/scope"},
+    "graph": {"type": "object", "required": ["dataset_sha256", "material_uid", "stack_uid"], "properties": {
+      "dataset_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+      "material_uid": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+      "stack_uid": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+    }, "additionalProperties": false},
+    "producer": {"type": "object", "required": ["id", "version", "evidence"], "properties": {"id": {"type": "string", "minLength": 1, "maxLength": 4096, "pattern": "\\S"}, "version": {"type": "string", "minLength": 1, "maxLength": 4096, "pattern": "\\S"}, "evidence": {"type": "string", "minLength": 1, "maxLength": 4096, "pattern": "\\S"}}, "additionalProperties": false},
+    "images": {"type": "array", "items": {"$ref": "#/$defs/image"}},
+    "coverage": {"const": "full_stack_channels"}
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "image": {"type": "object", "required": ["channel", "tile", "resource_id", "size", "interpretation"], "properties": {
+      "channel": {"enum": ["base_color", "height", "roughness", "metallic", "normal"]},
+      "tile": {"type": ["integer", "null"], "minimum": 1001, "maximum": 1999},
+      "resource_id": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"},
+      "size": {"type": "integer", "minimum": 0},
+      "interpretation": {"$ref": "urn:uspp:schema:export-plan:1.0#/$defs/image/properties/interpretation"}
+    }, "additionalProperties": false}
+  }
+}

@@ -1,6 +1,7 @@
 """HBO header/dataset value types and constants for the extractor."""
 import struct
-from dataclasses import dataclass
+import h5py
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Any
 
 
@@ -124,7 +125,7 @@ class ExtractedDataset:
     attributes: Dict[str, Any]
     attributes_dtypes: Dict[str, str]
     attributes_orders: Dict[str, int]
-    data: bytes  # Raw data, or decoded if applicable
+    data: h5py.Dataset  # Source payload handle, valid inside the extraction context.
     decoded: Optional[Any] = None  # Decoded representation
     creation_props: Optional[Dict[str, Any]] = None  # HDF5 creation properties
 
@@ -137,11 +138,13 @@ class ExtractedGroup:
     attributes: Dict[str, Any]
     datasets: List[str]
     subgroups: List[str]
+    attributes_dtypes: Dict[str, str] = field(default_factory=dict)
+    attributes_orders: Dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
 class SPPExtraction:
-    """Complete extraction result from an SPP file."""
+    """Native metadata and payload handles scoped to SPPExtractor.extract()."""
     source_file: str
     extraction_time: str
     hdf5_structure: Dict[str, Any]

@@ -38,6 +38,52 @@ The plugin shows a loss report before a lossy downgrade is built.
 
 ## What Is In This Repo
 
+An installable Python SDK is under development in `src/uspp/`.
+Ordinary project access starts with `uspp.open("drawing.uspp")`; layers expose
+names and arbitrary properties, and `project.save("edited.uspp")` preserves authored
+changes. [Generated C#/Lua object bindings](docs/generated-bindings.md) provide the
+same short operations over the shared engine. Runtime setup, target preparation
+and rendering still have the limitations described in that guide.
+It currently provides bounded archive/dataset access, validation, structured HBO
+inspection, JSON export, and byte-copy extraction of raw members and existing
+raster captures.
+It also provides [semantic inspection and material export](docs/semantic-export.md):
+source-linked native concepts, selected texture bundles, and an optional
+texture-backed MaterialX Standard Surface subset with explicit coverage.
+The [archive writer](docs/archive-writing.md) preserves unknown/opaque members
+and supports reviewed layer-label edits with checksum/reference checks.
+The [data export surface](docs/data-export.md) adds selectable dataset metadata
+CSV and converter scopes independent of textures. A compiled [C ABI with a C#
+binding](docs/native-abi.md) exposes read-only binary access in-process.
+[Native field selection](docs/native-selection.md) retrieves exact values by
+field names/indexes with raw provenance and explicit partial-result diagnostics.
+[External resources](docs/external-resources.md) can be explicitly mapped to
+native references, verified, and exported in a reviewed dependency bundle.
+Known native resource fields support paged discovery with exact byte provenance
+and source-bound selectors; file correspondence remains caller-controlled.
+[Embedded resources](docs/embedded-resources.md) expose ordered table entries,
+supported image-token links and verified byte-copy extraction of native payloads
+and metadata without external files or Painter.
+[Native image export](docs/native-image-export.md) decodes the observed v2 image
+integer layouts into exact samples and reviewed numeric PNG, using the optional
+images codec and explicit alpha evidence where needed. Explicit dataset selection
+also reaches unindexed images; RGBA16F storage is decompressed without guessing
+numeric byte order or converting it to PNG.
+[Evaluated-image inputs](docs/evaluation-workflow.md) feed external full-stack
+images into texture/MaterialX exports. A read-only Painter probe reports an
+explicitly configured session's APIs. Capture preparation reconstructs a
+source-bound native copy and settings/proof. Managed capture opens a private
+copy in an owned application process and publishes validated evaluated images;
+real Painter opening/rendering evidence is still pending.
+See [the SDK guide](docs/sdk-api.md) for installation and commands, and
+[the compatibility evidence](docs/compatibility.md) for implemented capabilities
+and remaining conversion work. This development SDK does not yet replace the
+existing conversion engine.
+
+The SDK can invoke that engine through [isolated conversion plans](docs/native-backend.md)
+for packing and native SPP conversions. Backend installation and target resources
+are explicit, and unresolved data/semantics block conversion.
+
 | Path | Purpose |
 | --- | --- |
 | [`universal_spp_plugin/`](universal_spp_plugin/README.md) | The Painter plugin. It adds a **Universal** menu for saving `.uspp` files and opening `.uspp` or `.spp` files inside Painter. |
@@ -208,7 +254,7 @@ universal_spp_plugin/bin/uspp_tool/uspp_tool.exe
 
 - Windows.
 - Python 3.11 or newer for source use.
-- Runtime Python packages: `h5py`, `numpy`, `mmh3`, `PyYAML`.
+- Runtime Python packages: `h5py`, `numpy`, `mmh3`, `lz4`, `pyspng`.
 - Maintainer and build packages: `pyinstaller`, `py7zr`, `minidump`.
 
 The plugin itself is a normal Painter Python plugin. It does not use admin

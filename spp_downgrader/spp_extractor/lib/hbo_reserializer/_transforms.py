@@ -1,5 +1,6 @@
 """TransformMixin for HBOSerializer (see serializer.py). Split out for organization."""
 import struct
+from urllib.parse import parse_qs, urlsplit
 from . import runtime
 
 
@@ -33,113 +34,6 @@ def _narrow_channel_mask(raw, size):
 
 
 class TransformMixin:
-    def _apply_data_action_fill_bitmap(self, fields):
-        items_field = self._get_field(fields, "items")
-        if not items_field:
-            return fields
-        items_val = items_field[2]
-        if items_val[0] != "array":
-            return fields
-        elem_kind, elems = items_val[1]
-        if elem_kind != "object" or not elems:
-            return fields
-        first = elems[0]
-        if first[0] != "object" or first[1][0] != "DataActionFillBitmap":
-            return fields
-
-        for i, elem in enumerate(elems):
-            if elem[0] != "object":
-                continue
-            elem_type, elem_fields = elem[1]
-            if elem_type != "DataActionFillBitmap":
-                continue
-
-            def tc(name):
-                return self._get_member_type(elem_type, name) or self._get_member_type("DataActionFillBitmap", name) or 0x09
-
-            # matrix identity
-            matrix_tc = tc("matrix")
-            identity = (
-                1.0, 0.0, 0.0, 0.0,
-                0.0, 1.0, 0.0, 0.0,
-                0.0, 0.0, 1.0, 0.0,
-                0.0, 0.0, 0.0, 1.0,
-            )
-            self._set_field(elem_fields, "matrix", matrix_tc, ("primitive", matrix_tc, self._pack_primitive(matrix_tc, identity)))
-
-            # filtering/addressing = 0
-            for name in ("filtering", "addressing"):
-                t = tc(name)
-                self._set_field(elem_fields, name, t, ("primitive", t, self._pack_primitive(t, 0)))
-
-            # enabled = true
-            enabled_tc = tc("enabled")
-            self._set_field(elem_fields, "enabled", enabled_tc, ("primitive", enabled_tc, self._pack_primitive(enabled_tc, 1)))
-
-            # channelTypes = -1
-            ch_tc = tc("channelTypes")
-            self._set_field(elem_fields, "channelTypes", ch_tc, ("primitive", ch_tc, self._pack_primitive(ch_tc, -1)))
-
-            # sources array normalization
-            sources_field = self._get_field(elem_fields, "sources")
-            if sources_field and sources_field[2][0] == "array":
-                src_kind, src_elems = sources_field[2][1]
-                if src_kind == "object":
-                    new_sources = []
-                    for src in src_elems:
-                        if src[0] != "object":
-                            new_sources.append(src)
-                            continue
-                        src_type, src_fields = src[1]
-
-                        # default channelTypes if missing
-                        src_channel = self._get_field(src_fields, "channelTypes")
-                        if not src_channel:
-                            src_ch_tc = self._get_member_type(src_type, "channelTypes") or ch_tc
-                            self._set_field(src_fields, "channelTypes", src_ch_tc, ("primitive", src_ch_tc, self._pack_primitive(src_ch_tc, -1)))
-                        elif src_channel[2][0] == "primitive":
-                            raw = src_channel[2][2]
-                            if len(raw) >= 4 and struct.unpack('<i', raw[:4])[0] == 0x7FFFFF:
-                                src_ch_tc = src_channel[1]
-                                self._set_field(src_fields, "channelTypes", src_ch_tc, ("primitive", src_ch_tc, self._pack_primitive(src_ch_tc, -1)))
-
-                        if src_type == "DataSourceProcedural":
-                            stroke_tc = self._get_member_type(src_type, "strokeWires") or 0x09
-                            self._set_field(src_fields, "strokeWires", stroke_tc, ("primitive", stroke_tc, self._pack_primitive(stroke_tc, 16)))
-
-                        url_to_bitmap = False
-                        bitmap_field = self._get_field(src_fields, "bitmap")
-                        if bitmap_field and bitmap_field[2][0] == "object":
-                            bmp_type, bmp_fields = bitmap_field[2][1]
-                            url_field = self._get_field(bmp_fields, "urlToBitmapRes")
-                            if url_field and url_field[2][0] == "primitive":
-                                raw = url_field[2][2]
-                                url_to_bitmap = raw[:1] != b"\x00" and any(b != 0 for b in raw)
-
-                        if url_to_bitmap:
-                            bg_field = self._get_field(src_fields, "backgroundColor")
-                            if bg_field and bg_field[2][0] == "primitive":
-                                raw = bg_field[2][2]
-                                if len(raw) == 16:
-                                    r, g, b, a = struct.unpack('<4f', raw)
-                                    color = (r * a, g * a, b * a)
-                                    color_tc = self._get_member_type(src_type, "color") or 6
-                                    self._set_field(src_fields, "color", color_tc, ("primitive", color_tc, self._pack_primitive(color_tc, color)))
-                                    opacity_tc = self._get_member_type(src_type, "opacity") or 3
-                                    self._set_field(src_fields, "opacity", opacity_tc, ("primitive", opacity_tc, self._pack_primitive(opacity_tc, a)))
-                        else:
-                            # force DataSourceBitmap
-                            src_type = "DataSourceBitmap"
-                            opacity_tc = self._get_member_type(src_type, "opacity") or 3
-                            self._set_field(src_fields, "opacity", opacity_tc, ("primitive", opacity_tc, self._pack_primitive(opacity_tc, 1.0)))
-                        new_sources.append(("object", (src_type, src_fields)))
-                    self._set_field(elem_fields, "sources", sources_field[1], ("array", ("object", new_sources)))
-
-            elems[i] = ("object", (elem_type, elem_fields))
-
-        items_val = ("array", ("object", elems))
-        self._set_field(fields, "items", items_field[1], items_val)
-        return fields
 
     def _build_per_channel_blending(self):
         if "DataBlending" not in self.type_map:
@@ -199,7 +93,8 @@ class TransformMixin:
         max_uid = 0
         for e in elems:
             if isinstance(e, tuple) and e[0] == "object" and e[1]:
-                for fn, _tc, v in e[1][1]:
+                for field in e[1][1]:
+                    fn, _tc, v = field[:3]
                     if fn == "uid" and isinstance(v, tuple) and v[0] == "primitive":
                         max_uid = max(max_uid, int.from_bytes(v[2], "little"))
         seen = set()
@@ -208,13 +103,14 @@ class TransformMixin:
             if isinstance(e, tuple) and e[0] == "object" and e[1]:
                 name, fields = e[1]
                 new_fields = list(fields)
-                for i, (fn, tc, v) in enumerate(new_fields):
+                for i, field in enumerate(new_fields):
+                    fn, tc, v = field[:3]
                     if fn == "uid" and isinstance(v, tuple) and v[0] == "primitive":
                         u = int.from_bytes(v[2], "little")
                         if u in seen:
                             max_uid += 1
                             u = max_uid
-                            new_fields[i] = (fn, tc, ("primitive", v[1], u.to_bytes(len(v[2]), "little")))
+                            new_fields[i] = (fn, tc, ("primitive", v[1], u.to_bytes(len(v[2]), "little"))) + field[3:]
                         seen.add(u)
                         break
                 e = ("object", (name, new_fields))
@@ -243,7 +139,8 @@ class TransformMixin:
         max_ident = f"{base}TonemappingMax"
 
         ident_tc = None
-        for name, tcode, _value in fields:
+        for field in fields:
+            name, tcode, _value = field[:3]
             if name == "identifier":
                 ident_tc = tcode
                 break
@@ -258,15 +155,16 @@ class TransformMixin:
             new_fields = []
             saw_ident = False
             saw_value = False
-            for name, tcode, value in fields:
+            for field in fields:
+                name, tcode, value = field[:3]
                 if name == "identifier":
-                    new_fields.append((name, ident_tc, ("string", new_ident.encode("utf-8"))))
+                    new_fields.append((name, ident_tc, ("string", new_ident.encode("utf-8"))) + field[3:])
                     saw_ident = True
                 elif name == "value":
-                    new_fields.append((name, val_tc, ("primitive", val_tc, new_raw)))
+                    new_fields.append((name, val_tc, ("primitive", val_tc, new_raw)) + field[3:])
                     saw_value = True
                 else:
-                    new_fields.append((name, tcode, value))
+                    new_fields.append(field)
             if not saw_ident:
                 new_fields.append(("identifier", ident_tc, ("string", new_ident.encode("utf-8"))))
             if not saw_value:
@@ -281,23 +179,18 @@ class TransformMixin:
         obj_name, fields = obj
         # Drop substance sources whose graph the target engine can't load (format-incompatible).
         if runtime.DROP_SUBSTANCE_GRAPHS and obj_name in ("DataSourceProcedural", "DataActionFilterProcedural"):
-            for _n, _t, _v in fields:
+            for field in fields:
+                _n, _t, _v = field[:3]
                 if _n == "procedural" and _v[0] == "object" and _v[1]:
-                    for _cn, _ct, _cv in (_v[1][1] or []):
+                    for child_field in (_v[1][1] or []):
+                        _cn, _ct, _cv = child_field[:3]
                         if _cn == "urlToSbsRes" and _cv[0] == "string":
-                            _u = _cv[1].decode("utf-8", "replace").lower()
-                            if any(g in _u for g in runtime.DROP_SUBSTANCE_GRAPHS):
+                            versions = parse_qs(urlsplit(_cv[1].decode("utf-8", "replace")).query).get("version", [])
+                            if len(versions) == 1 and versions[0] in runtime.DROP_SUBSTANCE_GRAPHS:
                                 return None  # cascade: drops the source, empties/drops its fill
-        if obj_name == "BakingTweakList" and runtime.TARGET_MEMBERS:
-            for _n, _t, _v in fields:
-                if _n == "bakerId" and _v[0] == "string":
-                    bid = _v[1].decode("utf-8", "replace")
-                    if any(tok not in runtime.TARGET_MEMBERS for tok in bid.split(".")):
-                        return None
-                    break
         new_fields = None
-        for i, (name, tcode, value) in enumerate(fields):
-            f = fields[i]
+        for i, f in enumerate(fields):
+            name, tcode, value = f[:3]
             # Bare name removes the field everywhere; "Type.field" removes it only
             # inside that object type (needed for common names like "enabled" that
             # are only invalid on a specific v11 object).
@@ -377,7 +270,7 @@ class TransformMixin:
             if nv is not value and new_fields is None:
                 new_fields = list(fields[:i])
             if new_fields is not None:
-                new_fields.append((name, tcode, nv) if nv is not value else f)
+                new_fields.append((name, tcode, nv) + f[3:] if nv is not value else f)
         return obj if new_fields is None else (obj_name, new_fields)
 
     def _normalize_fields(self, fields):
@@ -428,54 +321,6 @@ class TransformMixin:
                 new_fields.append((name, tcode, nv) if changed else f)
         return obj if new_fields is None else (obj_name, new_fields)
 
-    def _drop_unknown_members(self, obj):
-        """Drop members whose name is absent from the target version's binary (i.e. added
-        in a newer version). Authoritative + sound: a member the target really defines has
-        its name in that version's identifier set (runtime.TARGET_MEMBERS), so it is never
-        dropped; members new to a later version are. Replaces hand-listing removed members
-        per type. No-op when TARGET_MEMBERS is None (exact rebuild / data file missing)."""
-        members = runtime.TARGET_MEMBERS
-        if members is None:
-            return obj
-        obj_name, fields = obj
-        if fields is None:
-            return obj
-        new_fields = None
-        for i, f in enumerate(fields):
-            name, tcode, value = f[0], f[1], f[2]
-            if name and name not in members:
-                if new_fields is None:
-                    new_fields = list(fields[:i])
-                continue  # member does not exist in the target version -> drop it
-            nv = value
-            kind = value[0]
-            if kind == "object":
-                child = value[1]
-                nchild = self._drop_unknown_members(child)
-                if nchild is not child:
-                    nv = ("object", nchild)
-            elif kind == "array":
-                elem_kind, elems = value[1]
-                if elem_kind == "object":
-                    nelems = None
-                    for j, elem in enumerate(elems):
-                        if elem[0] == "object":
-                            ne = self._drop_unknown_members(elem[1])
-                            if ne is not elem[1]:
-                                if nelems is None:
-                                    nelems = list(elems[:j])
-                                nelems.append(("object", ne))
-                                continue
-                        if nelems is not None:
-                            nelems.append(elem)
-                    if nelems is not None:
-                        nv = ("array", ("object", nelems))
-            if nv is not value and new_fields is None:
-                new_fields = list(fields[:i])
-            if new_fields is not None:
-                new_fields.append((name, tcode, nv) if nv is not value else f)
-        return obj if new_fields is None else (obj_name, new_fields)
-
     def _apply_transforms_recursive(self, obj, keep_overrides=False):
         obj_name, fields = obj
         if fields is None:
@@ -491,7 +336,7 @@ class TransformMixin:
         if has_field_maps:
             base_fields = self._apply_field_xforms(obj_name, base_fields)
 
-        # Only downgrade transforms need the 4-tuple override marker.
+        # The fourth item is True for overrides, False for source, None for synthesis.
         if needs:
             obj_name, new_fields = self._apply_downgrade_transforms(obj_name, self._normalize_fields(base_fields))
             obj_name = runtime.TYPE_RENAME.get(obj_name, obj_name)
@@ -534,7 +379,7 @@ class TransformMixin:
             to = runtime.PRIMITIVE_RETYPE.get(val[1])
             if to is None:
                 return val, tc
-            size = self.PRIMITIVE_SIZES.get(to, len(val[2]))
+            size = self._target_primitive_size(to)
             b = val[2]
             if val[1] == 22 and to == 12:
                 b = _narrow_channel_mask(b, size)
@@ -618,7 +463,7 @@ class TransformMixin:
             # bitmask value (e.g. if a profile is mis-selected) into garbage.
             if vt and value and value[0] == "primitive" and value[1] != int(vt.get("code", tcode)):
                 to_code = int(vt.get("code", tcode))
-                size = self.PRIMITIVE_SIZES.get(to_code, len(value[2]))
+                size = self._target_primitive_size(to_code)
                 n = int.from_bytes(value[2], "little")
                 op = vt.get("op")
                 if op == "channel_enum_to_legacy_bitmask":
@@ -629,7 +474,7 @@ class TransformMixin:
             rt = runtime.FIELD_RETYPE.get(f"{obj_name}.{name}")
             if rt is not None and value and value[0] == "primitive":
                 to_code = int(rt)
-                size = self.PRIMITIVE_SIZES.get(to_code, len(value[2]))
+                size = self._target_primitive_size(to_code)
                 b = value[2]
                 if value[1] == 22 and to_code == 12:
                     b = _narrow_channel_mask(b, size)
@@ -641,7 +486,11 @@ class TransformMixin:
                 # wrap a single object into a one-element object array
                 value, tcode = ("array", ("object", [value])), 0x13
             elif rk == "object" and value and value[0] == "array":
-                elems = value[1][1]
+                elem_kind, elems = value[1]
+                if elem_kind != "object":
+                    raise ValueError(f"Cannot rekind {obj_name}.{name}: expected an object array")
+                if len(elems) > 1 and not (len(f) == 4 and f[3] is None):
+                    self.cardinality_losses[f"{obj_name}.{name}"] += len(elems) - 1
                 value = elems[0] if elems else ("object", ("", None))
                 tcode = 0x12
             new = runtime.FIELD_RENAME.get(f"{obj_name}.{name}")
@@ -657,162 +506,6 @@ class TransformMixin:
                 out.append((fname, tcode, value) + tuple(f[3:]))
         return fields4 if out is None else out
 
-    def _apply_targeted_overrides(self, obj):
-        obj_name, fields = obj
-        if fields is None:
-            return (obj_name, None)
-
-        def normalize_uv_transformation(value):
-            if not value or value[0] != "object":
-                return value
-            tf_name, tf_fields = value[1]
-            if not tf_fields:
-                return value
-
-            scale_field = self._get_field(tf_fields, "scale")
-            scale_factors = self._get_field(tf_fields, "scaleFactors")
-            if scale_field:
-                sf_tc = scale_factors[1] if scale_factors else (self._get_member_type(tf_name, "scaleFactors") or scale_field[1])
-                self._set_field_simple(tf_fields, "scaleFactors", sf_tc, scale_field[2])
-                self._remove_all_fields_simple(tf_fields, "scale")
-
-            if not self._get_field(tf_fields, "scaleMode"):
-                sm_tc = self._get_member_type(tf_name, "scaleMode") or 0x09
-                self._set_field_simple(tf_fields, "scaleMode", sm_tc, ("primitive", sm_tc, self._pack_primitive(sm_tc, 0)))
-
-            if not self._get_field(tf_fields, "scalePhysicalSize"):
-                sp_tc = self._get_member_type(tf_name, "scalePhysicalSize") or 2
-                self._set_field_simple(tf_fields, "scalePhysicalSize", sp_tc, ("primitive", sp_tc, struct.pack("<2f", 10.0, 10.0)))
-
-            return ("object", (tf_name, tf_fields))
-
-        base_fields = self._map_child_objects(fields, self._apply_targeted_overrides)
-
-        if obj_name not in ("DataStackActions", "DataSourceUniform", "DataTweakFloat", "Aluminum"):
-            return obj if base_fields is fields else (obj_name, base_fields)
-        # Own a mutable list before the in-place _set_field_simple/_reorder calls below.
-        fields = list(base_fields) if base_fields is fields else base_fields
-
-        if obj_name == "DataStackActions":
-            uid = self._extract_uid((obj_name, fields))
-            if uid in ((27, 0), 27, (125, 0), 125):
-                ma_field = self._get_field(fields, "maskActions")
-                ma_tc = ma_field[1] if ma_field else (self._get_member_type(obj_name, "maskActions") or self.CODE_OBJECT)
-                self._set_field_simple(fields, "maskActions", ma_tc, ("object_null", b""))
-                if not self._get_field(fields, "maskEnabled"):
-                    me_tc = self._get_member_type(obj_name, "maskEnabled") or 0x0A
-                    self._set_field_simple(fields, "maskEnabled", me_tc, ("primitive", me_tc, b"\xFF"))
-                if not self._get_field(fields, "maskInitial"):
-                    mi_tc = self._get_member_type(obj_name, "maskInitial") or 0x09
-                    self._set_field_simple(fields, "maskInitial", mi_tc, ("primitive", mi_tc, self._pack_primitive(mi_tc, 1)))
-            if uid in ((27, 0), 27):
-                if not self._get_field(fields, "tags"):
-                    tags_tc = self._get_member_type(obj_name, "tags") or 0x0B
-                    self._set_field_simple(fields, "tags", tags_tc, ("primitive", tags_tc, b"\x00\x00\x00\x00"))
-            fields = self._reorder_fields_simple(
-                fields,
-                [
-                    "items",
-                    "tags",
-                    "uid",
-                    "colorTag",
-                    "enabled",
-                    "enabledGeometryMask",
-                    "enabledMeshDefault",
-                    "enabledMeshList",
-                    "enabledUVTileDefault",
-                    "enabledUVTileList",
-                    "gammaCompensation",
-                    "geometryMaskType",
-                    "label",
-                    "Layer",
-                    "maskActions",
-                    "maskEnabled",
-                    "maskInitial",
-                    "perChannelBlending",
-                ],
-            )
-
-        if obj_name == "DataSourceUniform":
-            uid = self._extract_uid((obj_name, fields))
-            if uid in ((137, 0), 137):
-                uv_field = self._get_field(fields, "uvGrid")
-                uv_tc = uv_field[1] if uv_field else (self._get_member_type(obj_name, "uvGrid") or self.CODE_OBJECT)
-                self._set_field_simple(fields, "uvGrid", uv_tc, ("object_null", b""))
-                if not self._get_field(fields, "uvSamplingWrap"):
-                    wrap_tc = self._get_member_type(obj_name, "uvSamplingWrap") or 0x09
-                    self._set_field_simple(fields, "uvSamplingWrap", wrap_tc, ("primitive", wrap_tc, self._pack_primitive(wrap_tc, 3)))
-                if not self._get_field(fields, "tags"):
-                    tags_tc = self._get_member_type(obj_name, "tags") or 0x0B
-                    self._set_field_simple(fields, "tags", tags_tc, ("primitive", tags_tc, b"\x00\x00\x00\x00"))
-                uv_tf = self._get_field(fields, "uvTransformation")
-                if uv_tf and uv_tf[2][0] == "object":
-                    uv_tc = uv_tf[1]
-                    self._set_field_simple(fields, "uvTransformation", uv_tc, normalize_uv_transformation(uv_tf[2]))
-            fields = self._dedupe_fields_simple(fields)
-            fields = self._reorder_fields_simple(
-                fields,
-                [
-                    "channelTypes",
-                    "color",
-                    "opacity",
-                    "uid",
-                    "tags",
-                    "uvGrid",
-                    "uvSamplingWrap",
-                    "uvTransformation",
-                ],
-            )
-
-        if obj_name == "DataTweakFloat":
-            ident = self._extract_identifier((obj_name, fields))
-            uid = self._extract_uid((obj_name, fields))
-            if ident == "brush_pattern":
-                if uid in ((200, 0), 200):
-                    uv_field = self._get_field(fields, "uvGrid")
-                    uv_tc = uv_field[1] if uv_field else (self._get_member_type(obj_name, "uvGrid") or self.CODE_OBJECT)
-                    self._set_field_simple(fields, "uvGrid", uv_tc, ("object_null", b""))
-            elif ident == "Noise_Opacity" and uid in ((152, 0), 152):
-                uv_field = self._get_field(fields, "uvGrid")
-                uv_tc = uv_field[1] if uv_field else (self._get_member_type(obj_name, "uvGrid") or self.CODE_OBJECT)
-                self._set_field_simple(fields, "uvGrid", uv_tc, ("object_null", b""))
-            if uid in ((200, 0), 200, (152, 0), 152):
-                if not self._get_field(fields, "uvSamplingWrap"):
-                    wrap_tc = self._get_member_type(obj_name, "uvSamplingWrap") or 0x09
-                    self._set_field_simple(fields, "uvSamplingWrap", wrap_tc, ("primitive", wrap_tc, self._pack_primitive(wrap_tc, 3)))
-                if not self._get_field(fields, "tags"):
-                    tags_tc = self._get_member_type(obj_name, "tags") or 0x0B
-                    self._set_field_simple(fields, "tags", tags_tc, ("primitive", tags_tc, b"\x00\x00\x00\x00"))
-                uv_tf = self._get_field(fields, "uvTransformation")
-                if uv_tf and uv_tf[2][0] == "object":
-                    uv_tc = uv_tf[1]
-                    self._set_field_simple(fields, "uvTransformation", uv_tc, normalize_uv_transformation(uv_tf[2]))
-            fields = self._reorder_fields_simple(
-                fields,
-                [
-                    "identifier",
-                    "uid",
-                    "value",
-                    "urlToSbsRes",
-                    "resource",
-                    "randomDrawsCountLog2",
-                    "randomDrawsSeed",
-                    "stampCycleCount",
-                    "strokeWires",
-                    "tags",
-                    "uvGrid",
-                    "uvSamplingWrap",
-                    "uvTransformation",
-                ],
-            )
-
-        if obj_name == "Aluminum":
-            ma_field = self._get_field(fields, "maskActions")
-            if ma_field:
-                ma_tc = ma_field[1]
-                self._set_field_simple(fields, "maskActions", ma_tc, ("object_null", b""))
-
-        return (obj_name, fields)
 
     def _tweak_identifier_str(self, tfields):
         for f in tfields:
@@ -901,10 +594,6 @@ class TransformMixin:
         if obj_name == "BakingTweakList":
             fields = self._migrate_baking_tweaklist(fields)
 
-        if obj_name == "DataActionFill":
-            fields = [f for f in fields if f[0] != "symmetry"]
-            fields = self._apply_data_action_fill_bitmap(fields)
-
         if obj_name == "DataActionPaint":
             brush = next((f for f in fields if f[0] == "brush"), None)
             if brush and brush[2][0] == "object" and brush[2][1][0] == "DataBrushFill":
@@ -931,13 +620,13 @@ class TransformMixin:
                             "manualResolutionOverride",
                             manual[2][1],
                             manual[2],
-                            False,
+                            manual[3] if len(manual) == 4 else False,
                         )
                     res_entry = (
                         "resolutionOverride",
                         0x09,
                         ("primitive", 0x09, mode_raw[:4]),
-                        False,
+                        overridden,
                     )
                     new_fields = []
                     for idx, f in enumerate(fields):
@@ -975,12 +664,6 @@ class TransformMixin:
 
         if obj_name in ("DataSourceUniform", "DataTweakFloat", "DataTweakFloat3", "DataTweakFloat4"):
             if obj_name == "DataSourceUniform":
-                uid = self._extract_uid((obj_name, fields))
-                if uid in ((137, 0), 137):
-                    uv_field = self._get_field(fields, "uvGrid")
-                    if uv_field:
-                        uv_tc = uv_field[1]
-                        self._set_field(fields, "uvGrid", uv_tc, ("object_null", b""))
                 fields = self._dedupe_fields_simple(fields)
                 order = {
                     "channelTypes": 0,
@@ -993,19 +676,6 @@ class TransformMixin:
                     "uvTransformation": 6,
                 }
             else:
-                if obj_name == "DataTweakFloat":
-                    ident = self._extract_identifier((obj_name, fields))
-                    uid = self._extract_uid((obj_name, fields))
-                    if ident == "brush_pattern" and uid in ((200, 0), 200):
-                        uv_field = self._get_field(fields, "uvGrid")
-                        if uv_field:
-                            uv_tc = uv_field[1]
-                            self._set_field(fields, "uvGrid", uv_tc, ("object_null", b""))
-                    elif ident == "Noise_Opacity" and uid in ((152, 0), 152):
-                        uv_field = self._get_field(fields, "uvGrid")
-                        if uv_field:
-                            uv_tc = uv_field[1]
-                            self._set_field(fields, "uvGrid", uv_tc, ("object_null", b""))
                 order = {
                     "identifier": 0,
                     "uid": 1,
@@ -1026,7 +696,7 @@ class TransformMixin:
             for name in ("inputMinimum", "inputMaximum", "gamma", "outputMinimum", "outputMaximum", "clamp"):
                 field = self._get_field(fields, name)
                 if field:
-                    level_fields.append((name, field[1], field[2], False))
+                    level_fields.append(field)
             if level_fields:
                 levels_tc = self._get_member_type(obj_name, "levels")
                 levels_field = self._get_field(fields, "levels")
@@ -1034,7 +704,8 @@ class TransformMixin:
                     levels_tc = levels_field[1]
                 if levels_tc is None:
                     levels_tc = self.CODE_OBJECT
-                self._set_field(fields, "levels", levels_tc, ("object", ("DataLevels", level_fields)))
+                origin = False if any(len(f) != 4 or f[3] is not None for f in level_fields) else None
+                self._set_field(fields, "levels", levels_tc, ("object", ("DataLevels", level_fields)), overridden=origin)
                 for name in ("inputMinimum", "inputMaximum", "gamma", "outputMinimum", "outputMaximum", "clamp"):
                     self._remove_field(fields, name)
 
@@ -1067,7 +738,8 @@ class TransformMixin:
                         new_elems.append(("object", (mat_type, mat_fields)))
                     if first_norm and not doc_norm:
                         nm_tc = self._get_member_type(obj_name, "normalMapSyscoord") or first_norm[1]
-                        self._set_field(fields, "normalMapSyscoord", nm_tc, first_norm[2])
+                        self._set_field(fields, "normalMapSyscoord", nm_tc, first_norm[2],
+                                        overridden=first_norm[3] if len(first_norm) == 4 else False)
                     self._set_field(fields, "materials", mats[1], ("array", ("object", new_elems)))
             if not self._get_field(fields, "tangentSpaceMode"):
                 ts_tc = self._get_member_type(obj_name, "tangentSpaceMode") or 9
@@ -1092,11 +764,9 @@ class TransformMixin:
             actions_field = self._get_field(fields, "actions")
             if actions_field and not self._get_field(fields, "items"):
                 items_tc = self._get_member_type(obj_name, "items") or actions_field[1]
-                self._set_field(fields, "items", items_tc, actions_field[2])
+                self._set_field(fields, "items", items_tc, actions_field[2],
+                                overridden=actions_field[3] if len(actions_field) == 4 else False)
                 self._remove_field(fields, "actions")
-            uid = self._extract_uid((obj_name, fields))
-            if uid in ((27, 0), 27, (125, 0), 125):
-                self._remove_field(fields, "maskActions")
             fields = self._reorder_fields_simple(
                 fields,
                 [
@@ -1120,9 +790,6 @@ class TransformMixin:
                     "perChannelBlending",
                 ],
             )
-
-        if obj_name == "DataMaterialStack":
-            self._remove_field(fields, "type")
 
         if obj_name == "Aluminum":
             ma_field = self._get_field(fields, "maskActions")
@@ -1150,7 +817,8 @@ class TransformMixin:
                                 val_field = self._get_field(tweak_fields, "value")
                                 if val_field and val_field[2][0] == "primitive":
                                     dst_tc = self._get_member_type(obj_name, ident) or val_field[1]
-                                    self._set_field(fields, ident, dst_tc, val_field[2])
+                                    self._set_field(fields, ident, dst_tc, val_field[2],
+                                                    overridden=val_field[3] if len(val_field) == 4 else False)
                                     moved = True
                                     continue
                             new_elems.append(elem)
@@ -1243,7 +911,8 @@ class TransformMixin:
             stencil_field = self._get_field(fields, "stencilMatrix")
             if stencil_field:
                 proj_tc = self._get_member_type(obj_name, "projMatrix") or stencil_field[1]
-                self._set_field(fields, "projMatrix", proj_tc, stencil_field[2])
+                self._set_field(fields, "projMatrix", proj_tc, stencil_field[2],
+                                overridden=stencil_field[3] if len(stencil_field) == 4 else False)
                 self._remove_field(fields, "stencilMatrix")
             stencil_tc = self._get_member_type(obj_name, "sourceStencil") or self.CODE_NULL
             self._set_field(fields, "sourceStencil", stencil_tc, ("null", b""))
@@ -1302,8 +971,11 @@ class TransformMixin:
                         opacity_tc = self._get_member_type(point_type, "opacity")
                         if opacity_tc is None:
                             opacity_tc = size_tc
-                        self._set_field(point_fields, "size", size_tc, ("primitive", size_tc, self._pack_primitive(size_tc, size_val)))
-                        self._set_field(point_fields, "opacity", opacity_tc, ("primitive", opacity_tc, self._pack_primitive(opacity_tc, opacity_val)))
+                        origin = pressure_field[3] if pressure_field and len(pressure_field) == 4 else False
+                        self._set_field(point_fields, "size", size_tc, ("primitive", size_tc, self._pack_primitive(size_tc, size_val)),
+                                        overridden=origin if size_enabled and pressure_val is not None else None)
+                        self._set_field(point_fields, "opacity", opacity_tc, ("primitive", opacity_tc, self._pack_primitive(opacity_tc, opacity_val)),
+                                        overridden=origin if flow_enabled and pressure_val is not None else None)
                         self._remove_field(point_fields, "pressure")
                         new_points.append(("object", (point_type, point_fields)))
                     self._set_field(stroke_fields, "points", points_field[1], ("array", ("object", new_points)))

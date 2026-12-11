@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "universal-spp-sdk"
+version = "0.1.0.dev0"
+description = "USPP archive data, material export, and isolated native conversion"
+readme = "docs/sdk-api.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE", "NOTICE.md"]
+dependencies = ["jsonschema>=4.18", "referencing>=0.28.4", "cbor2>=6.2.0.post2,<7"]
+
+[project.optional-dependencies]
+materialx = ["MaterialX>=1.39,<1.40"]
+editing = ["mmh3>=5,<6"]
+images = ["lz4>=4.3,<5", "pypng>=0.20220715.0,<1", "pyspng>=0.1.4,<1"]
+armorpaint = ["trimesh>=5,<6"]
+
+[project.scripts]
+uspp = "uspp.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+uspp = ["schemas/*.json"]
+"uspp.codecs" = ["primitive_sizes.json"]

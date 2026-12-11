@@ -14,20 +14,6 @@ def prim(code, b):
     return ("primitive", code, b)
 
 
-def test_drop_unknown_identity_and_drop():
-    s = _ser()
-    runtime.TARGET_MEMBERS = frozenset({"keep", "x", "DataTimelineKey", "type", "value"})
-    obj = ("DataTimelineKey", [("type", 9, prim(9, b"\0\0\0\0")),
-                               ("value", 1, prim(1, b"\0\0\0\0")),
-                               ("x", 1, prim(1, b"\0\0\0\0"))])
-    assert s._drop_unknown_members(obj) is obj, "unchanged drop must return same object"
-    obj2 = ("T", [("keep", 1, prim(1, b"\1")), ("gone", 1, prim(1, b"\2"))])
-    out = s._drop_unknown_members(obj2)
-    assert out is not obj2 and [f[0] for f in out[1]] == ["keep"], out
-    runtime.TARGET_MEMBERS = None
-    assert s._drop_unknown_members(obj2) is obj2, "TARGET_MEMBERS=None must be a no-op"
-
-
 def test_narrow_identity_and_change():
     s = _ser()
     runtime.PRIMITIVE_RETYPE = {22: 12}

@@ -31,6 +31,16 @@ def arr(*objects):
 
 
 class RasterPlanScopeTests(unittest.TestCase):
+    def test_missing_stack_uid_does_not_merge_distinct_materials_or_stacks(self):
+        planner = rp.RasterPlanner(dataset="paint/document.bin", target="8.1")
+        for material, stack in ((0, 0), (1, 0), (1, 1)):
+            request = rp.RasterRequest(dataset="paint/document.bin", target="8.1",
+                scope=rp.S_FULL_STACK_CHANNEL, kind=rp.K_CHANNEL,
+                material_index=material, stack_index=stack)
+            planner._add(request)
+        self.assertEqual(len(planner.requests), 3)
+        self.assertEqual(len({r.id for r in planner.requests}), 3)
+
     def make_classifier(self, blacklist=()):
         return clf.Classifier(
             schema={
@@ -45,13 +55,6 @@ class RasterPlanScopeTests(unittest.TestCase):
                 "DataActionGroup": ["subStack", "uid"],
                 "DataSourceBitmap": ["bitmap", "uid"],
             },
-            target_members=frozenset({
-                "DataLayerColor", "DataLayerGroup", "DataStackActions", "DataActionFill",
-                "DataActionGroup", "DataSourceBitmap", "DataDocument",
-                "DataMaterial", "DataMaterialStack", "DataStackLayers",
-                "uid", "items", "actions", "maskActions", "sources",
-                "subStack", "materials", "stacks", "stack",
-            }),
             blacklist=blacklist,
             unknown_appearance_unsupported=True,
         )
@@ -75,6 +78,21 @@ class RasterPlanScopeTests(unittest.TestCase):
         self.assertEqual(reqs[0]["scope"], rp.S_MASK_STACK)
         self.assertEqual(reqs[0]["kind"], rp.K_MASK)
         self.assertEqual(reqs[0]["layer_uid"], 10)
+
+    def test_saved_selection_actions_only_require_capture_on_a_paint_layer(self):
+        def smudge_actions():
+            return field("actions", oval(obj("DataStackActions", [
+                field("items", arr(obj("DataActionSmudge")), 0x13),
+            ])))
+
+        layer = obj("DataLayerColor", [field("uid", prim(9, 10), 9), smudge_actions()])
+        root = obj("DataMaterialStack", [
+            field("selections", arr(obj("DataSelectionNode", [smudge_actions()])), 0x13),
+            field("stack", oval(obj("DataStackLayers", [field("items", arr(layer), 0x13)]))),
+        ])
+
+        requests = self.collect(root, blacklist=["DataActionSmudge"])
+        self.assertEqual([req["capture"]["selector"] for req in requests], [[10, "<channel>"]])
 
     def test_mask_stack_requests_are_coalesced_by_layer(self):
         root = obj("DataLayerColor", [
@@ -152,7 +170,7 @@ class RasterPlanScopeTests(unittest.TestCase):
             ["<material>", "<stack>", "<channel>"],
         )
 
-    def test_masked_reference_effects_produce_separate_overlay_requests(self):
+    def test_masked_reference_effects_share_a_full_stack_capture_without_another_mask(self):
         def effect(uid, source_uid, label):
             return obj("DataLayerGroup", [
                 field("uid", prim(9, uid), 9),
@@ -189,18 +207,14 @@ class RasterPlanScopeTests(unittest.TestCase):
 
         reqs = self.collect(root, blacklist=["DataSourceReference"])
 
-        self.assertEqual(len(reqs), 2)
-        self.assertEqual({req["scope"] for req in reqs}, {rp.S_EFFECT_OVERLAY})
-        self.assertEqual(
-            {req["label"] for req in reqs},
-            {"Iris Right Override", "Iris Left Override"},
-        )
-        self.assertEqual(len({req["id"] for req in reqs}), 2)
-        self.assertEqual({req["stack_uid"] for req in reqs}, {900})
-        self.assertEqual(
-            {tuple(req["capture"]["mask_selector"]) for req in reqs},
-            {(42, "mask"), (43, "mask")},
-        )
+        self.assertEqual(len(reqs), 1)
+        self.assertEqual(reqs[0]["scope"], rp.S_FULL_STACK_CHANNEL)
+        self.assertEqual(reqs[0]["stack_uid"], 900)
+        self.assertEqual(reqs[0]["preserves_editability"], "low")
+        self.assertEqual(reqs[0]["visual_confidence"], "unverified")
+        self.assertNotIn("mask_selector", reqs[0]["capture"])
+        self.assertIn("Iris Right Override", reqs[0]["label"])
+        self.assertIn("Iris Left Override", reqs[0]["label"])
 
     def test_full_stack_channel_only_shadows_matching_local_channels(self):
         root = obj("DataDocument", [

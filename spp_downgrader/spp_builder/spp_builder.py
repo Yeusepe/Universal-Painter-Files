@@ -18,7 +18,7 @@ import json
 import zipfile
 import tempfile
 import struct
-import fnmatch
+import math
 from pathlib import Path
 from typing import Dict, List, Any, Optional, Tuple
 
@@ -33,11 +33,10 @@ except ImportError:
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'spp_extractor'))
 
-from hbo_encoder import encode_to_hbo
-from lib.config_manager import load_config
+from lib.output import atomic_output
 from lib.hbo_reserializer import HBOSerializer
 from lib.shader_compat import LEGACY_OPENPBR_SHADER, OPENPBR_LOSS, uses_openpbr
-from spp_extractor import _version_value_offset
+from spp_extractor import _version_value_offset, _dataset_selections
 
 
 def _emit_progress(frac, msg):
@@ -51,7 +50,6 @@ def _emit_progress(frac, msg):
 from lib.migration_profile import ACTIVE as PROFILE
 
 BINARY_MAGIC = 0x1B7C2FDD
-BINARY_MAGIC_V11 = 0x69000B11
 
 
 def _version_key(label):
@@ -66,26 +64,23 @@ def _raster_request_applies_to_target(request, target_label):
     return request_key is None or target_key is None or target_key <= request_key
 
 
+def _typed_attribute(obj, name, value, dtype, order):
+    """Restore saved types, including scalar and byte-order metadata."""
+    if dtype is None:
+        obj.attrs[name] = value
+        return
+    from h5py import h5a, h5s, h5t
+    array = np.asarray(value, dtype=np.dtype(dtype))
+    datatype = h5t.py_create(array.dtype)
+    if order in (h5t.ORDER_LE, h5t.ORDER_BE) and hasattr(datatype, 'set_order'):
+        datatype.set_order(order)
+    space = h5s.create_simple(array.shape) if array.shape else h5s.create(h5s.SCALAR)
+    attribute = h5a.create(obj.id, name.encode('utf-8'), datatype, space)
+    attribute.write(array)
+
+
 class SPPBuilder:
     """Build SPP (HDF5) files from extracted USPP data."""
-
-    V10_DATASET_RENAMES = {
-        'editor/iraysettings2.ini': 'editor/iraysettings.ini',
-        'editor/layersstackstate2.bin': 'editor/layersstackstate.bin',
-        'editor/viewersettings2.ini': 'editor/viewersettings.ini',
-    }
-
-    V10_DATA_VERSION_MAP = {
-        'baking/baking.ini': 20,
-        'editor/camera.ini': 2,
-        'editor/colorprofile.ini': 0,
-        'editor/iraysettings.ini': 1,
-        'editor/layersstackstate.bin': 2,
-        'editor/posteffects.ini': 7,
-        'editor/viewersettings.ini': 26,
-        'paint/default_material.bin': 81,
-        'paint/document.bin': 81,
-    }
 
     def __init__(self, verbose: bool = False, target_major: Optional[int] = None,
                  preserve_source: bool = False):
@@ -96,16 +91,12 @@ class SPPBuilder:
         # source metadata. Doing so turns an already-v8 project into a second
         # v8 downgrade and can restamp its HBO streams with a newer data version.
         self.preserve_source = bool(preserve_source)
-        self._downgrade_config = None
         # Fast mode: minimal output compression for throwaway temp files (plugin "Open").
         self.fast = bool(os.environ.get("SPP_FAST"))
         self._prepared_raster_resources = []
         self._raster_replacements = {}
         self._raster_required_ids = set()
         self._raster_requests = []
-        # Apply migration profile overrides for dataset renames and data versions.
-        self.V10_DATASET_RENAMES = PROFILE.dataset_renames or self.V10_DATASET_RENAMES
-        self.V10_DATA_VERSION_MAP = PROFILE.data_version_map or self.V10_DATA_VERSION_MAP
 
     def log(self, message: str):
         if self.verbose:
@@ -116,14 +107,14 @@ class SPPBuilder:
     # needs graphs dropped/swapped.
     SUBSTANCE_MAX_FORMAT = {8: 6}
 
-    def _compute_drop_substance_graphs(self, zf):
+    def _compute_drop_substance_graphs(self, zf, datasets_info):
         """Find embedded substance graphs whose cooked .sbsasm format exceeds what the
         target's substance engine can read, and (when no lower-format copy is shippable)
         mark them for dropping so the engine never tries to load them and crash."""
         from lib import hbo_reserializer as _hr
         _hr.runtime.DROP_SUBSTANCE_GRAPHS = set()
         maxfmt = self.SUBSTANCE_MAX_FORMAT.get(self.target_major)
-        if maxfmt is None:
+        if self.preserve_source or maxfmt is None:
             return
         try:
             import py7zr, io
@@ -131,11 +122,14 @@ class SPPBuilder:
             self.log("  (py7zr unavailable; cannot check substance graph formats)")
             return
         drop = set()
-        for n in zf.namelist():
-            if not (n.endswith('.sbsar.bin') and 'alg_meta' not in n):
+        for path, info in datasets_info.items():
+            if not (path.startswith('resources/') and path.count('/') == 1
+                    and path.endswith('.sbsar')):
                 continue
             try:
-                with py7zr.SevenZipFile(io.BytesIO(zf.read(n))) as a:
+                safe_path = path.replace('/', '_').replace('\\', '_')
+                data_file = info.get('data_file') or f'data/{safe_path}.bin'
+                with py7zr.SevenZipFile(io.BytesIO(zf.read(data_file))) as a:
                     if not any(x.endswith('.sbsasm') for x in a.getnames()):
                         continue
                     with tempfile.TemporaryDirectory() as td:
@@ -144,11 +138,10 @@ class SPPBuilder:
                             for fl in files:
                                 if not fl.endswith('.sbsasm'):
                                     continue
-                                h = open(os.path.join(root, fl), 'rb').read(8)
+                                with open(os.path.join(root, fl), 'rb') as stream:
+                                    h = stream.read(8)
                                 if h[:4] == b'SBAM' and h[6] > maxfmt:
-                                    gname = fl[:-len('.sbsasm')].rsplit('.sbsar', 1)[0]
-                                    gname = re.sub(r'\.v\d+$', '', gname)
-                                    drop.add(gname.lower())
+                                    drop.add(path[len('resources/'):])
             except Exception:
                 continue
         if drop:
@@ -207,21 +200,7 @@ class SPPBuilder:
                     self.log(f"Target version: {self.target_major}")
 
                 # Drop substance graphs whose cooked format the target engine can't read.
-                self._compute_drop_substance_graphs(zf)
-
-                # Load the target version's member allowlist and drop identifiers its reader
-                # does not recognize.
-                from lib import hbo_reserializer as _hr
-                if self.target_major:
-                    label = os.environ.get("SPP_TARGET_VERSION") or str(self.target_major)
-                    _hr.runtime.TARGET_MEMBERS = _hr.runtime.load_members(label)
-                    if _hr.runtime.TARGET_MEMBERS:
-                        self.log(f"  target member allowlist: v{label} "
-                                 f"({len(_hr.runtime.TARGET_MEMBERS)} identifiers)")
-                    else:
-                        self.log(f"  WARNING: no member allowlist for v{label}")
-                else:
-                    _hr.runtime.TARGET_MEMBERS = None
+                self._compute_drop_substance_graphs(zf, datasets_info)
 
                 if self.target_major:
                     self._report_raster_fallbacks(zf, datasets_info)
@@ -236,7 +215,8 @@ class SPPBuilder:
                 # Create HDF5 file
                 print(f"Creating: {output_spp_path}")
                 # Keep HDF5 format within v1.10 bounds to match Painter's reader.
-                with h5py.File(str(output_spp_path), 'w', libver=('earliest', 'v110')) as hf:
+                with atomic_output(uspp_path, output_spp_path) as temporary, \
+                        h5py.File(temporary, 'w', libver=('earliest', 'v110')) as hf:
                     # Recreate structure from tree
                     self._create_structure(hf, structure, zf, groups_info, datasets_info)
                     self._inject_raster_resources(hf)
@@ -252,28 +232,22 @@ class SPPBuilder:
         return True
 
     def _report_raster_fallbacks(self, zf: zipfile.ZipFile, datasets_info: Dict):
-        """Non-mutating report for raster fallbacks. Until bitmap-resource injection is
-        verified, missing assets intentionally do not change build output."""
-        try:
-            from lib.raster_manifest import load_from_zip, summarize
-        except Exception:
-            return
+        """Collect applicable fallback requests before preparing bitmap resources."""
+        from lib.raster_manifest import load_from_zip, summarize
         target_label = os.environ.get("SPP_TARGET_VERSION") or (str(self.target_major) if self.target_major else None)
         live_requests = []
         for path, info in datasets_info.items():
-            if not info.get("is_hbo"):
-                continue
             if path not in ("paint/document.bin", "paint/default_material.bin"):
                 continue
             data_file = info.get("data_file")
             if not data_file:
                 continue
-            try:
-                raw = zf.read(data_file)
-                live_requests.extend(HBOSerializer(raw).raster_plan(dataset_path=path, target_label=target_label))
-            except Exception as e:
-                self.log(f"  Raster planning failed for {path}: {e}")
-                continue
+            if not info.get("is_hbo"):
+                with zf.open(data_file) as probe:
+                    if probe.read(4) != struct.pack("<I", BINARY_MAGIC):
+                        continue
+            raw = zf.read(data_file)
+            live_requests.extend(HBOSerializer(raw).raster_plan(dataset_path=path, target_label=target_label))
         raster_manifest = load_from_zip(zf)
         captured_requests = [
             request for request in (raster_manifest.get("requests") or [])
@@ -286,6 +260,9 @@ class SPPBuilder:
             request.get("id"): request for request in live_requests if request.get("id")
         })
         requests = list(requests_by_id.values())
+        unused = {r.get("request_id") for r in raster_manifest.get("skipped_requests", [])
+                  if r.get("reason") == "unused_texture_set"}
+        requests = [r for r in requests if r.get("id") not in unused]
         self._raster_requests = requests
         self._raster_required_ids = {r.get("id") for r in requests if r.get("id")}
         self.log(
@@ -303,129 +280,69 @@ class SPPBuilder:
                          "will apply matching graph rewrites during HBO conversion")
 
     def _prepare_raster_resources(self, zf: zipfile.ZipFile):
-        try:
-            from lib.raster_manifest import load_from_zip
-            from raster_resources import RasterResourceError, prepare_png_resource
-        except Exception as e:
-            self.log(f"  Raster resource encoder unavailable: {e}")
-            return
         self._prepared_raster_resources = []
         self._raster_replacements = {}
         required_ids = set(getattr(self, "_raster_required_ids", set()) or set())
+        if self.preserve_source or not required_ids:
+            return
+        from lib.raster_manifest import load_from_zip
+        from raster_resources import prepare_png_resource
         manifest = load_from_zip(zf)
-        assets = list(manifest.get("assets") or [])
-        if self.target_major and not required_ids:
-            return
-        if required_ids:
-            assets = [a for a in assets if a.get("request_id") in required_ids]
+        assets = [a for a in manifest.get("assets", []) if a.get("request_id") in required_ids]
         if not assets:
-            return
-        skipped = 0
+            raise ValueError("Required raster captures are missing")
         prepared_by_archive = {}
         for asset in assets:
             arc = asset.get("archive_path")
             if not arc:
-                skipped += 1
-                continue
+                raise ValueError("Required raster capture has no archive path")
             mime = (asset.get("mime") or "").lower()
             if mime and mime != "image/png":
-                skipped += 1
-                self.log(f"  Raster asset skipped (not PNG): {arc}")
-                continue
-            try:
-                request_id = asset.get("request_id") or asset.get("sha256") or f"asset_{len(self._prepared_raster_resources)}"
-                prepared = prepared_by_archive.get(arc)
-                if prepared is None:
-                    png = zf.read(arc)
-                    resource_id = asset.get("sha256") or request_id
-                    prepared = prepare_png_resource(png, resource_id)
-                    prepared["asset"] = dict(asset)
-                    prepared["request_id"] = request_id
-                    prepared_by_archive[arc] = prepared
-                    self._prepared_raster_resources.append(prepared)
-                key = asset.get("request_id") or arc
-                self._raster_replacements.setdefault(key, []).append({
-                    "url": prepared["url"],
-                    "channel": asset.get("channel"),
-                    "channel_index": asset.get("channel_index"),
-                    "channel_type": asset.get("channel_type"),
-                    "material": asset.get("material"),
-                    "material_index": asset.get("material_index"),
-                    "stack": asset.get("stack"),
-                    "stack_index": asset.get("stack_index"),
-                    "kind": asset.get("kind"),
-                    "uv_tile": asset.get("uv_tile"),
-                    "archive_path": arc,
-                })
-            except RasterResourceError as e:
-                skipped += 1
-                self.log(f"  Raster asset skipped: {arc} ({e})")
-            except Exception as e:
-                skipped += 1
-                self.log(f"  Raster asset injection failed: {arc} ({e})")
-        if self._prepared_raster_resources:
-            self.log(f"  Prepared {len(self._prepared_raster_resources)} raster bitmap resource(s)")
-        if skipped:
-            self.log(f"  Skipped {skipped} raster asset(s)")
+                raise ValueError("Required raster capture is not PNG")
+            request_id = asset["request_id"]
+            prepared = prepared_by_archive.get(arc)
+            if prepared is None:
+                prepared = prepare_png_resource(zf.read(arc), asset.get("sha256") or request_id)
+                prepared["asset"] = dict(asset)
+                prepared["request_id"] = request_id
+                prepared_by_archive[arc] = prepared
+                self._prepared_raster_resources.append(prepared)
+            self._raster_replacements.setdefault(request_id, []).append({
+                "url": prepared["url"],
+                "channel": asset.get("channel"),
+                "channel_index": asset.get("channel_index"),
+                "channel_type": asset.get("channel_type"),
+                "material": asset.get("material"),
+                "material_index": asset.get("material_index"),
+                "stack": asset.get("stack"),
+                "stack_index": asset.get("stack_index"),
+                "kind": asset.get("kind"),
+                "uv_tile": asset.get("uv_tile"),
+                "archive_path": arc,
+            })
+        if required_ids.difference(self._raster_replacements):
+            raise ValueError("Not every required raster capture was prepared")
+        self.log(f"  Prepared {len(self._prepared_raster_resources)} raster bitmap resource(s)")
 
     def _inject_raster_resources(self, hf: h5py.File):
-        try:
-            from raster_resources import write_prepared_resource
-        except Exception:
-            return
         prepared_resources = list(getattr(self, "_prepared_raster_resources", []) or [])
         if not prepared_resources:
             return
-        injected = 0
-        skipped = 0
+        from raster_resources import write_prepared_resource
         for prepared in prepared_resources:
-            try:
-                write_prepared_resource(hf, prepared, _m3_x64_128)
-                injected += 1
-            except Exception as e:
-                skipped += 1
-                self.log(f"  Raster asset injection failed: {prepared.get('token')} ({e})")
-        if injected:
-            self.log(f"  Injected {injected} raster bitmap resource(s)")
-        if skipped:
-            self.log(f"  Skipped {skipped} raster asset(s)")
+            write_prepared_resource(hf, prepared, _m3_x64_128)
+        self.log(f"  Injected {len(prepared_resources)} raster bitmap resource(s)")
 
     def _create_structure(self, hf: h5py.File, tree: Dict,
                           zf: zipfile.ZipFile, groups_info: Dict, datasets_info: Dict):
         """Recursively create HDF5 structure from tree."""
 
-        # Handle root attributes
-        if 'attributes' in tree:
+        if tree.get('attributes'):
+            metadata = json.loads(zf.read('metadata.json'))
             for attr_name in tree['attributes']:
-                try:
-                    # Try to read attribute value from metadata
-                    metadata = json.loads(zf.read('metadata.json'))
-                    if 'root_attributes' in metadata and attr_name in metadata['root_attributes']:
-                        value = metadata['root_attributes'][attr_name]
-                        dtype_hint = None
-                        if 'root_attributes_dtypes' in metadata:
-                            dtype_hint = metadata['root_attributes_dtypes'].get(attr_name)
-                        order_hint = None
-                        if 'root_attributes_orders' in metadata:
-                            order_hint = metadata['root_attributes_orders'].get(attr_name)
-                        if isinstance(value, list):
-                            if order_hint == 1 and (not dtype_hint or np.dtype(dtype_hint) == np.dtype('uint8')):
-                                try:
-                                    from h5py import h5a, h5s, h5t
-                                    arr = np.array(value, dtype=np.uint8)
-                                    space = h5s.create_simple(arr.shape)
-                                    attr_id = h5a.create(hf.id, attr_name.encode('utf-8'), h5t.STD_U8BE, space)
-                                    attr_id.write(arr)
-                                except Exception:
-                                    hf.attrs[attr_name] = np.array(value, dtype=np.uint8)
-                            elif dtype_hint:
-                                hf.attrs[attr_name] = np.array(value, dtype=np.dtype(dtype_hint))
-                            else:
-                                hf.attrs[attr_name] = np.array(value, dtype=np.uint8)
-                        else:
-                            hf.attrs[attr_name] = value
-                except:
-                    pass
+                _typed_attribute(hf, attr_name, metadata['root_attributes'][attr_name],
+                                 metadata.get('root_attributes_dtypes', {}).get(attr_name),
+                                 metadata.get('root_attributes_orders', {}).get(attr_name))
 
         # Create children
         if 'children' in tree:
@@ -458,16 +375,9 @@ class SPPBuilder:
         # Set attributes if available
         attrs = group_info.get('attributes', {})
         for attr_name, value in attrs.items():
-            try:
-                if isinstance(value, list):
-                    if all(isinstance(v, int) and 0 <= v <= 255 for v in value):
-                        group.attrs[attr_name] = np.array(value, dtype=np.uint8)
-                    else:
-                        group.attrs[attr_name] = np.array(value)
-                else:
-                    group.attrs[attr_name] = value
-            except Exception:
-                continue
+            _typed_attribute(group, attr_name, value,
+                             group_info.get('attributes_dtypes', {}).get(attr_name),
+                             group_info.get('attributes_orders', {}).get(attr_name))
 
         # Create children
         if 'children' in tree:
@@ -476,25 +386,6 @@ class SPPBuilder:
                     self._create_group(group, child_name, child, zf, groups_info, datasets_info)
                 elif child['type'] == 'dataset':
                     self._create_dataset(group, child_name, child, zf, datasets_info)
-
-    def _infer_hbo_header(self, data: bytes) -> Optional[Dict[str, Any]]:
-        if len(data) < 4:
-            return None
-        magic = struct.unpack('<I', data[:4])[0]
-        if magic == BINARY_MAGIC_V11:
-            return {'format': 'v11_binary', 'data_version': None}
-        if len(data) < 12:
-            return None
-        magic, version_check, data_version = struct.unpack('<III', data[:12])
-        if magic != BINARY_MAGIC:
-            return None
-        if version_check == 0:
-            fmt = 'v10'
-        elif version_check == 1:
-            fmt = 'v11'
-        else:
-            fmt = f'unknown({version_check})'
-        return {'format': fmt, 'data_version': data_version}
 
     # Shader-helper functions present in v11/v12 shader libs (lib-sss.glsl etc.) but
     # absent in v10-and-below. name -> GLSL stub giving the v10-equivalent behaviour
@@ -542,12 +433,12 @@ class SPPBuilder:
         # the engine trusts the cache by hash and faults on the mismatch; for bigger jumps
         # it just shows blank until toggled. Either way the cache is invalid -> strip it so
         # Painter recomputes fresh on open (a freshly-made project has no computed cache).
-        if str(path).startswith('texture-cache'):
+        if str(path).startswith('texture-cache') and not self.preserve_source:
             return
         output_path = path
         output_name = name
-        if self.target_major and self.target_major <= 10:
-            renamed = self.V10_DATASET_RENAMES.get(path)
+        if self.target_major:
+            renamed = PROFILE.dataset_renames.get(path)
             if renamed:
                 output_path = renamed
                 output_name = renamed.split('/')[-1]
@@ -560,16 +451,29 @@ class SPPBuilder:
         # Get dataset info
         ds_info = datasets_info.get(path, {})
 
-        # Create safe filename
+        # Explicit references are authoritative; older archives may omit them.
         safe_path = path.replace('/', '_').replace('\\', '_')
-        data_file = f'data/{safe_path}.bin'
-        decoded_file = f'decoded/{safe_path}.json'
+        data_file = ds_info.get('data_file') or f'data/{safe_path}.bin'
 
-        # Read raw data
+        _target_fmt = PROFILE.data.get("target_format", "inline")
+        _downgrade = not self.preserve_source and (bool(self.target_major and self.target_major <= 10) or _target_fmt == "registry")
+
+        try:
+            payload_info = zf.getinfo(data_file)
+        except KeyError as exc:
+            raise ValueError(f"No original payload for {path}") from exc
+
+        # Only transformation candidates need a complete byte buffer.
         data = None
         raw_data = None
         data_modified = False
-        if data_file in zf.namelist():
+        needs_buffer = not self.preserve_source and bool(self.target_major) and (
+            path == 'projectsettings.ini' or
+            self.target_major <= 10 and path.endswith('.shader') and '/.alg_meta/' not in path)
+        if _downgrade and not needs_buffer:
+            with zf.open(data_file) as probe:
+                needs_buffer = probe.read(4) == struct.pack('<I', BINARY_MAGIC)
+        if needs_buffer:
             raw_data = zf.read(data_file)
 
         # On ANY downgrade, restamp projectsettings.ini's version: the opening Painter must
@@ -596,77 +500,18 @@ class SPPBuilder:
                 raw_data = patched
                 data_modified = True
 
-        # Check if we have decoded data that needs re-encoding
-        if (ds_info.get('is_hbo') and decoded_file in zf.namelist()
-                and (not self.preserve_source or raw_data is None)):
-            try:
-                decoded = json.loads(zf.read(decoded_file))
-
-                # Re-encode HBO
-                hbo_header = ds_info.get('hbo_header', {}) or {}
-                if not hbo_header and raw_data is not None:
-                    hbo_header = self._infer_hbo_header(raw_data) or {}
-                format_version = hbo_header.get('format', 'v10')
-                data_version = hbo_header.get('data_version', 20)
-                if self.target_major and self.target_major <= 10 and format_version != 'v11_binary':
-                    format_version = 'v10'
-                    data_version = self._get_target_data_version(output_path, hbo_header)
-
-                # Get the data section from decoded
-                if 'data' in decoded:
-                    if decoded.get('_lossy'):
-                        self.log("  Skipping re-encode (lossy decode)")
-                        data = None
-                    elif self.target_major and self.target_major <= 10 and output_path in (
-                        'paint/document.bin', 'paint/default_material.bin'
-                    ):
-                        try:
-                            self._downgrade_paint_v11_to_v10(decoded['data'])
-                            data_modified = True
-                        except Exception as e:
-                            self.log(f"  Warning: paint downgrade failed: {e}")
-                    elif format_version == 'v11_binary':
-                        # Only re-encode if binary payloads are present
-                        if isinstance(decoded['data'], dict) and (
-                            'objects' in decoded['data'] or 'text_entries' in decoded['data']
-                        ):
-                            self.log("  Re-encoding HBO (v11_binary)")
-                            data = encode_to_hbo(
-                                decoded['data'],
-                                version='v11_binary',
-                                data_version=data_version
-                            )
-                            data_modified = True
-                    else:
-                        self.log(f"  Re-encoding HBO ({format_version})")
-                        data = encode_to_hbo(
-                            decoded['data'],
-                            version=format_version,
-                            data_version=data_version
-                        )
-                        data_modified = True
-
-            except Exception as e:
-                self.log(f"  Warning: Failed to re-encode HBO: {e}")
-                data = None
-
         # Downgrade registry source to the target format (v10 inline, or v11/v12
         # registry when the active profile's target_format is "registry").
-        _target_fmt = PROFILE.data.get("target_format")
-        _downgrade = bool(self.target_major and self.target_major <= 10) or _target_fmt == "registry"
         if data is None and raw_data is not None and _downgrade:
-            if len(raw_data) >= 12 and struct.unpack('<I', raw_data[:4])[0] == BINARY_MAGIC:
+            if len(raw_data) >= 4 and struct.unpack('<I', raw_data[:4])[0] == BINARY_MAGIC:
                 _, version_check, data_version = struct.unpack('<III', raw_data[:12])
                 # version_check 1 = registry source (v11/v12); 0 = inline source (v8/v9/v10).
                 if version_check in (0, 1):
                     try:
                         serializer = HBOSerializer(raw_data)
-                        blacklist, max_data_version = self._get_downgrade_rules()
-                        target_data_version = self._get_target_data_version(
-                            output_path,
-                            {'data_version': data_version},
-                            max_data_version=max_data_version
-                        )
+                        if not PROFILE.data:
+                            raise ValueError("Native migration requires a selected profile; use uspp_tool build --target")
+                        target_data_version = PROFILE.data_version_for(path, data_version)
                         overrides = None
                         if output_path in ('paint/document.bin', 'paint/default_material.bin'):
                             overrides = {
@@ -709,7 +554,7 @@ class SPPBuilder:
                                 },
                             }
                         data = serializer.prune_and_reserialize(
-                            blacklist,
+                            PROFILE.blacklist,
                             target_data_version,
                             overrides=(None if _target_fmt == "registry" else overrides),
                             raster_replacements=getattr(self, "_raster_replacements", None),
@@ -718,15 +563,21 @@ class SPPBuilder:
                             target_label=os.environ.get("SPP_TARGET_VERSION") or (str(self.target_major) if self.target_major else None),
                         )
                         data_modified = True
+                        if data is None:
+                            raise ValueError("HBO migration returned no output")
+                        from lib.lossiness import cardinality_loss_report, projection_loss_report
+                        losses = (cardinality_loss_report(serializer.cardinality_losses, path)
+                                  + projection_loss_report(serializer.projection_losses, path))
+                        for loss in losses:
+                            print(f"Warning: {loss}")
                         raster_stats = getattr(serializer, "raster_stats", {}) or {}
                         if raster_stats.get("error"):
-                            self.log(f"  Raster replacement failed: {raster_stats['error']}")
+                            raise ValueError(f"Raster replacement failed: {raster_stats['error']}")
                         if any(raster_stats.get(k) for k in (
                             "mask_stacks_replaced",
                             "sources_replaced",
                             "content_actions_replaced",
                             "layers_replaced",
-                            "effect_overlays_replaced",
                             "full_stacks_replaced",
                         )):
                             parts = []
@@ -738,252 +589,102 @@ class SPPBuilder:
                                 parts.append(f"actions={raster_stats['content_actions_replaced']}")
                             if raster_stats.get("layers_replaced"):
                                 parts.append(f"layers={raster_stats['layers_replaced']}")
-                            if raster_stats.get("effect_overlays_replaced"):
-                                parts.append(f"effects={raster_stats['effect_overlays_replaced']}")
                             if raster_stats.get("full_stacks_replaced"):
                                 parts.append(f"full_stacks={raster_stats['full_stacks_replaced']}")
                             self.log("  Raster replacements applied: " + ", ".join(parts))
-                        self.log("  Transcoded HBO (v11 -> v10)")
+                        self.log(f"  Transcoded HBO to {_target_fmt}")
                     except Exception as e:
-                        self.log(f"  Warning: Failed to transcode HBO: {e}")
+                        raise ValueError(f"HBO migration failed for {path}: {e}") from e
+                else:
+                    raise ValueError(f"Unsupported HBO source framing {version_check} in {path}")
 
         # Fall back to raw binary data
         if data is None and raw_data is not None:
             data = raw_data
 
-        if data is None:
-            self.log(f"  Warning: No data for {path}")
-            data = b''
-
-        # Create dataset
-        dtype = tree.get('dtype', 'uint8')
-        try:
-            np_dtype = np.dtype(dtype)
-        except Exception:
-            np_dtype = np.uint8
-
-        arr = np.frombuffer(data, dtype=np_dtype)
+        np_dtype = np.dtype(tree.get('dtype', 'uint8'))
+        payload_size = len(data) if data is not None else payload_info.file_size
+        if not np_dtype.itemsize or payload_size % np_dtype.itemsize:
+            raise ValueError(f"Payload byte size disagrees with native dtype for {path}")
         creation_props = ds_info.get('creation_props') or {}
-        shape = creation_props.get('shape') or tree.get('shape')
-        if shape:
-            try:
-                if int(np.prod(shape)) == arr.size:
-                    arr = arr.reshape(shape)
-                elif data_modified:
-                    # When transcoding/downgrading, allow the new payload size to define shape.
-                    shape = None
-            except Exception:
-                pass
+        shape = creation_props.get('shape', tree.get('shape'))
+        resized = shape is not None and math.prod(shape) * np_dtype.itemsize != payload_size
+        if resized and not data_modified:
+            raise ValueError(f"Payload shape disagrees with native metadata for {path}")
+        shape = (payload_size // np_dtype.itemsize,) if shape is None or resized else tuple(shape)
 
-        chunks = None
-        if creation_props.get('chunks'):
-            chunks = tuple(creation_props['chunks'])
-        elif arr.dtype == np.uint8 and arr.ndim == 1 and arr.nbytes > 0x8000:
-            chunk_len = min(arr.shape[0], 0x10000)
-            if chunk_len > 0:
-                chunks = (chunk_len,)
-
-        maxshape = creation_props.get('maxshape')
-        if shape is None:
+        chunks = tuple(creation_props['chunks']) if creation_props.get('chunks') else None
+        if chunks is None and (data_modified or 'chunks' not in creation_props):
+            if np_dtype == np.uint8 and len(shape) == 1 and payload_size > 0x8000:
+                chunks = (min(shape[0], 0x10000),)
+        maxshape = creation_props.get('maxshape') if not resized else None
+        maxshape = tuple(maxshape) if maxshape else None
+        if maxshape == shape:
             maxshape = None
-        if maxshape:
-            maxshape = tuple(maxshape)
-            if shape and not any(m is None for m in maxshape) and list(maxshape) == list(shape):
-                maxshape = None
+        if data_modified and chunks:
+            chunks = tuple(min(c, max(1, n)) for c, n in zip(chunks, shape))
 
-        if chunks:
-            effective_shape = tuple(shape) if shape is not None else arr.shape
-            if not maxshape or any(m is not None and c > m for c, m in zip(chunks, maxshape)):
-                chunks = tuple(min(c, max(1, s)) for c, s in zip(chunks, effective_shape))
+        compression = creation_props.get('compression')
+        if compression == 'deflate':
+            compression = 'gzip'
+        compression_opts = creation_props.get('compression_opts')
+        if self.fast and compression in ('gzip', 'deflate'):
+            compression_opts = 1
 
-        ds_kwargs = {}
-        if chunks:
-            ds_kwargs['chunks'] = chunks
-        if creation_props.get('compression') is not None:
-            ds_kwargs['compression'] = creation_props.get('compression')
-        if creation_props.get('compression_opts') is not None:
-            ds_kwargs['compression_opts'] = creation_props.get('compression_opts')
-        # Fast mode (plugin "Open" path -> throwaway temp file): re-deflating ~hundreds of
-        # MB at the original gzip level dominates build time. Cap to level 1 -- same data,
-        # Painter reads it identically, just a bigger temp file that's deleted after open.
-        if self.fast and ds_kwargs.get('compression') in ('gzip', 'deflate'):
-            ds_kwargs['compression_opts'] = 1
-        if creation_props.get('shuffle') is not None:
-            ds_kwargs['shuffle'] = creation_props.get('shuffle')
-        if creation_props.get('fletcher32') is not None:
-            ds_kwargs['fletcher32'] = creation_props.get('fletcher32')
-        if creation_props.get('scaleoffset') is not None:
-            ds_kwargs['scaleoffset'] = creation_props.get('scaleoffset')
+        from h5py import h5d, h5s, h5t, h5p
+        # Consume h5py's filter setup rather than maintaining a second implementation.
+        dcpl = h5py.filters.fill_dcpl(
+            h5p.create(h5p.DATASET_CREATE), shape, np_dtype, chunks=chunks,
+            compression=compression, compression_opts=compression_opts,
+            shuffle=creation_props.get('shuffle'), fletcher32=creation_props.get('fletcher32'),
+            maxshape=maxshape, scaleoffset=creation_props.get('scaleoffset'), external=None)
+        if (not data_modified and creation_props.get('layout') is not None
+                and dcpl.get_layout() != creation_props['layout']):
+            dcpl.set_layout(int(creation_props['layout']))
         fill_defined = creation_props.get('fill_value_defined')
-        if fill_defined is None:
-            if creation_props.get('fillvalue') is not None:
-                ds_kwargs['fillvalue'] = creation_props.get('fillvalue')
-        elif fill_defined == 2:
-            # User-defined fill value.
-            if creation_props.get('fillvalue') is not None:
-                ds_kwargs['fillvalue'] = creation_props.get('fillvalue')
-        if creation_props.get('fill_time') is not None:
-            fill_time_map = {0: 'alloc', 1: 'never', 2: 'ifset'}
-            fill_time = fill_time_map.get(creation_props.get('fill_time'))
-            if fill_time:
-                ds_kwargs['fill_time'] = fill_time
-        # Avoid writing mtime_new object header messages; match original files.
+        if creation_props.get('fillvalue') is not None and fill_defined in (None, 2):
+            dcpl.set_fill_value(np.array(creation_props['fillvalue'], dtype=np_dtype))
+        for key, setter in (
+                ('fill_time', dcpl.set_fill_time), ('alloc_time', dcpl.set_alloc_time),
+                ('attr_creation_order', dcpl.set_attr_creation_order)):
+            if creation_props.get(key) is not None:
+                setter(int(creation_props[key]))
+        if creation_props.get('attr_phase_change') is not None:
+            dcpl.set_attr_phase_change(*creation_props['attr_phase_change'])
         if creation_props.get('track_times') is not None:
-            ds_kwargs['track_times'] = False
-        if maxshape:
-            ds_kwargs['maxshape'] = maxshape
+            dcpl.set_obj_track_times(bool(creation_props['track_times']))
 
-        dtype_order = creation_props.get('dtype_order')
-        use_low_level = dtype_order is not None and (shape is not None)
-        low_level_ok = False
+        datatype = h5t.py_create(np_dtype, logical=True)
+        order = creation_props.get('dtype_order')
+        if order in (h5t.ORDER_BE, h5t.ORDER_LE):
+            datatype.set_order(order)
+        maximum = tuple(h5s.UNLIMITED if n is None else int(n) for n in maxshape) if maxshape else None
+        space = h5s.create_simple(shape, maximum) if shape else h5s.create(h5s.SCALAR)
+        ds = h5py.Dataset(h5d.create(parent.id, output_name.encode('utf-8'), datatype, space, dcpl=dcpl))
 
-        if use_low_level:
-            try:
-                from h5py import h5d, h5s, h5t, h5p
-
-                # HDF5 dataspace
-                if shape:
-                    space_shape = tuple(int(s) for s in shape)
-                else:
-                    space_shape = arr.shape
-                if maxshape:
-                    maxshape_tuple = tuple(h5s.UNLIMITED if m is None else int(m) for m in maxshape)
-                else:
-                    maxshape_tuple = None
-                space = h5s.create_simple(space_shape, maxshape_tuple)
-
-                # HDF5 datatype with explicit byte order
-                if np_dtype == np.dtype('uint8'):
-                    if dtype_order == h5t.ORDER_BE:
-                        dtype_id = h5t.STD_U8BE
-                    else:
-                        dtype_id = h5t.STD_U8LE
-                elif np_dtype == np.dtype('uint64'):
-                    if dtype_order == h5t.ORDER_BE:
-                        dtype_id = h5t.STD_U64BE
-                    else:
-                        dtype_id = h5t.STD_U64LE
-                else:
-                    dtype_id = h5t.py_create(np_dtype)
-                    try:
-                        if dtype_order in (h5t.ORDER_BE, h5t.ORDER_LE):
-                            dtype_id.set_order(dtype_order)
-                    except Exception:
-                        pass
-
-                # Dataset creation property list
-                dcpl = h5p.create(h5p.DATASET_CREATE)
-                if chunks:
-                    dcpl.set_chunk(chunks)
-                if ds_kwargs.get('compression') in ('gzip', 'deflate'):
-                    level = ds_kwargs.get('compression_opts')
-                    if level is None:
-                        level = 4
-                    try:
-                        dcpl.set_deflate(int(level))
-                    except Exception:
-                        pass
-                if ds_kwargs.get('shuffle'):
-                    dcpl.set_shuffle()
-                if ds_kwargs.get('fletcher32'):
-                    dcpl.set_fletcher32()
-                if ds_kwargs.get('scaleoffset') is not None:
-                    scaleoffset = ds_kwargs.get('scaleoffset')
-                    try:
-                        if isinstance(scaleoffset, (list, tuple)) and len(scaleoffset) == 2:
-                            dcpl.set_scaleoffset(scaleoffset[1], scaleoffset[0])
-                        else:
-                            dcpl.set_scaleoffset(scaleoffset, 0)
-                    except Exception:
-                        pass
-                if ds_kwargs.get('fillvalue') is not None:
-                    try:
-                        dcpl.set_fill_value(np.array(ds_kwargs['fillvalue'], dtype=np_dtype))
-                    except Exception:
-                        pass
-                if creation_props.get('fill_time') is not None:
-                    try:
-                        dcpl.set_fill_time(int(creation_props.get('fill_time')))
-                    except Exception:
-                        pass
-                if creation_props.get('alloc_time') is not None:
-                    try:
-                        dcpl.set_alloc_time(int(creation_props.get('alloc_time')))
-                    except Exception:
-                        pass
-                if creation_props.get('track_times') is not None:
-                    try:
-                        dcpl.set_obj_track_times(False)
-                    except Exception:
-                        pass
-
-                # Create dataset and write data
-                dset_id = h5d.create(parent.id, output_name.encode('utf-8'), dtype_id, space, dcpl=dcpl)
-                dset_id.write(h5s.ALL, h5s.ALL, arr)
-                ds = parent[output_name]
-                low_level_ok = True
-            except Exception:
-                low_level_ok = False
-
-        if not low_level_ok:
-            try:
-                ds = parent.create_dataset(output_name, data=arr, **ds_kwargs)
-            except TypeError:
-                # Older h5py builds may not support all dataset kwargs.
-                ds_kwargs.pop('track_times', None)
-                ds_kwargs.pop('fill_time', None)
-                ds = parent.create_dataset(output_name, data=arr, **ds_kwargs)
+        if data is not None:
+            ds[()] = np.frombuffer(data, dtype=np_dtype).reshape(shape)
+        else:
+            with zf.open(data_file) as source:
+                for selection, block_shape in _dataset_selections(ds):
+                    count = math.prod(block_shape) * np_dtype.itemsize
+                    raw = source.read(count)
+                    if len(raw) != count:
+                        raise ValueError(f"Truncated original payload for {path}")
+                    ds[selection] = np.frombuffer(raw, dtype=np_dtype).reshape(block_shape)
+                if source.read(1):
+                    raise ValueError(f"Unexpected extra payload bytes for {path}")
 
         # Set attributes from original info
         attrs = ds_info.get('attributes', {})
         attrs_dtypes = ds_info.get('attributes_dtypes', {})
         attrs_orders = ds_info.get('attributes_orders', {})
         for attr_name, value in attrs.items():
-            try:
-                dtype_hint = attrs_dtypes.get(attr_name)
-                order_hint = attrs_orders.get(attr_name)
-                if isinstance(value, list):
-                    if order_hint == 1 and (not dtype_hint or np.dtype(dtype_hint) == np.dtype('uint8')):
-                        try:
-                            from h5py import h5a, h5s, h5t
-                            arr = np.array(value, dtype=np.uint8)
-                            space = h5s.create_simple(arr.shape)
-                            attr_id = h5a.create(ds.id, attr_name.encode('utf-8'), h5t.STD_U8BE, space)
-                            attr_id.write(arr)
-                            continue
-                        except Exception:
-                            pass
-                    if attr_name == 'm3_x64_128' and len(value) == 2:
-                        if dtype_hint:
-                            ds.attrs[attr_name] = np.array(value, dtype=np.dtype(dtype_hint))
-                        else:
-                            ds.attrs[attr_name] = np.array(value, dtype=np.uint64)
-                    elif all(isinstance(v, int) and 0 <= v <= 255 for v in value):
-                        if dtype_hint:
-                            ds.attrs[attr_name] = np.array(value, dtype=np.dtype(dtype_hint))
-                        else:
-                            ds.attrs[attr_name] = np.array(value, dtype=np.uint8)
-                    else:
-                        if dtype_hint:
-                            ds.attrs[attr_name] = np.array(value, dtype=np.dtype(dtype_hint))
-                        else:
-                            ds.attrs[attr_name] = np.array(value)
-                else:
-                    ds.attrs[attr_name] = value
-            except Exception:
-                continue
+            _typed_attribute(ds, attr_name, value, attrs_dtypes.get(attr_name), attrs_orders.get(attr_name))
 
         # Compute m3_x64_128 only if it existed in the source or data was modified
         if 'm3_x64_128' in attrs and (data_modified or 'm3_x64_128' not in ds.attrs):
-            try:
-                h0, h1 = _m3_x64_128(bytes(data))
-                dtype_hint = attrs_dtypes.get('m3_x64_128')
-                if dtype_hint:
-                    ds.attrs['m3_x64_128'] = np.array([h0, h1], dtype=np.dtype(dtype_hint))
-                else:
-                    ds.attrs['m3_x64_128'] = np.array([h0, h1], dtype=np.uint64)
-            except Exception:
-                pass
+            ds.attrs.modify('m3_x64_128', np.asarray(_m3_x64_128(data), dtype=np.uint64))
 
         # If we renamed the dataset, mirror the metadata under the v10 name
         if output_path != path:
@@ -1060,127 +761,6 @@ class SPPBuilder:
                 struct.pack_into('>I', data, offset, target_value)
         return bytes(data)
 
-    def _get_downgrade_rules(self) -> Tuple[List[str], int]:
-        # Prefer migration profile rules; use downgrade_config.yaml when no profile is loaded.
-        if PROFILE.blacklist or PROFILE.target_max_data_version:
-            return PROFILE.blacklist, (PROFILE.target_max_data_version or 81)
-        if self._downgrade_config is None:
-            try:
-                self._downgrade_config = load_config()
-            except Exception:
-                self._downgrade_config = ([], 81)
-        return self._downgrade_config
-
-    def _get_target_data_version(self, dataset_path: str, hbo_header: Optional[Dict[str, Any]],
-                                 max_data_version: Optional[int] = None) -> int:
-        if max_data_version is None:
-            _, max_data_version = self._get_downgrade_rules()
-        # Apply the profile's per-dataset data-version map (inline and registry targets).
-        if self.V10_DATA_VERSION_MAP:
-            mapped = self.V10_DATA_VERSION_MAP.get(dataset_path)
-            if mapped is not None:
-                return mapped
-            for pattern, cap in self.V10_DATA_VERSION_MAP.items():
-                if '*' in pattern and fnmatch.fnmatchcase(dataset_path, pattern):
-                    source = (hbo_header or {}).get('data_version')
-                    return min(source, cap) if isinstance(source, int) else cap
-        if hbo_header:
-            data_version = hbo_header.get('data_version')
-            if isinstance(data_version, int):
-                if max_data_version is not None:
-                    return min(data_version, max_data_version)
-                return data_version
-        return max_data_version if max_data_version is not None else 20
-
-    def _get_type_name(self, obj: Any) -> Optional[str]:
-        if not isinstance(obj, dict):
-            return None
-        for key in ('_type', 'type', 'type_name', 'typeName', '__type'):
-            value = obj.get(key)
-            if isinstance(value, str):
-                return value
-        return None
-
-    def _iter_typed_objects(self, data: Any):
-        stack = [(None, data)]
-        while stack:
-            inherited_type, obj = stack.pop()
-            if isinstance(obj, dict):
-                obj_type = self._get_type_name(obj) or inherited_type
-                if obj_type:
-                    yield obj, obj_type
-                for key, value in obj.items():
-                    if isinstance(value, dict):
-                        child_type = self._get_type_name(value)
-                        if not child_type and isinstance(key, str) and key[:1].isupper() and key.isalnum():
-                            child_type = key
-                        stack.append((child_type, value))
-                    elif isinstance(value, list):
-                        for item in value:
-                            stack.append((None, item))
-            elif isinstance(obj, list):
-                for item in obj:
-                    stack.append((None, item))
-
-    def _iter_points(self, strokes: Any):
-        if isinstance(strokes, list):
-            for stroke in strokes:
-                if isinstance(stroke, dict):
-                    points = stroke.get('points')
-                    if isinstance(points, list):
-                        yield from points
-        elif isinstance(strokes, dict):
-            points = strokes.get('points')
-            if isinstance(points, list):
-                yield from points
-
-    def _downgrade_paint_v11_to_v10(self, data: Any) -> None:
-        if not isinstance(data, dict):
-            return
-
-        strokes = data.get('strokes3D')
-        if strokes is None:
-            return
-
-        for point in self._iter_points(strokes):
-            if not isinstance(point, dict):
-                continue
-            # v10 stores stroke size/opacity on the layer, not per point.
-            point['size'] = 0.0
-            point['opacity'] = 0.0
-            point.pop('pressure', None)
-
-        identity_matrix = [
-            1.0, 0.0, 0.0, 0.0,
-            0.0, 1.0, 0.0, 0.0,
-            0.0, 0.0, 1.0, 0.0,
-            0.0, 0.0, 0.0, 1.0,
-        ]
-
-        for obj, obj_type in self._iter_typed_objects(data):
-            if obj_type == 'DataSymmetry':
-                obj['enabled'] = 0
-                obj['count'] = 0
-                obj['matrix'] = identity_matrix
-            elif obj_type == 'DataBrushStamp':
-                obj['resolutionOverride'] = [1024, 1024]
-            elif obj_type == 'DataBrushRibbon':
-                obj['changeFlags'] = 0
-                use_count = obj.get('useCount')
-                tiling_mode = 1 if isinstance(use_count, int) and use_count > 0 else 0
-                obj['tilingMode'] = tiling_mode
-                obj['omitEndsWhenClosed'] = 0
-                obj['alphaBlendingMode'] = 2
-                obj['perChannelBlending'] = []
-                obj.pop('overlappingMode', None)
-            elif obj_type == 'DataActionFill':
-                obj['type'] = 0
-                obj['typeMetadata'] = ""
-
-            brush = obj.get('brush') if isinstance(obj, dict) else None
-            brush_type = self._get_type_name(brush)
-            if brush_type == 'DataBrushFill':
-                obj.pop('sourceTransparent', None)
 
 
 def _m3_x64_128(data: bytes, seed: int = 0xF13A0239) -> tuple[int, int]:

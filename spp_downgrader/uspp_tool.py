@@ -12,17 +12,19 @@ Subcommands:
 Direction (S = .uspp created version, T = target/running version):
   T == S            exact          rebuild at S, no transform
   T  > S            native_upgrade rebuild at S, Painter upgrades on open
-  T  < S            downgrade      compose profile v{S}_to_v{T} (lossy)
+  T  < S            downgrade      execute profile chain v{S}_to_v{T} (lossy)
 """
 import os
 import sys
 import json
 import zipfile
 import argparse
+import contextlib
 import struct
 
 TOOL_VERSION = "1.0.0"
 FORMAT_VERSION = 2
+SDK_ADAPTER_PROTOCOL = 1
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, "spp_extractor"))
@@ -146,12 +148,7 @@ def _reload_profile_engine():
 def _bind_raster_target(s_label, t_label):
     os.environ["SPP_PROFILE"] = f"v{s_label}_to_v{t_label}"
     os.environ["SPP_TARGET_VERSION"] = t_label
-    hr = _reload_profile_engine()
-    try:
-        hr.runtime.TARGET_MEMBERS = hr.runtime.load_members(t_label)
-    except Exception:
-        hr.runtime.TARGET_MEMBERS = None
-    return hr
+    return _reload_profile_engine()
 
 
 def _hbo_raster_requests(raw, dataset_path, s_label, t_label):
@@ -160,31 +157,42 @@ def _hbo_raster_requests(raw, dataset_path, s_label, t_label):
     if len(raw) < 12 or struct.unpack("<I", raw[:4])[0] != 0x1B7C2FDD:
         return []
     hr = _bind_raster_target(s_label, t_label)
-    try:
-        return hr.HBOSerializer(raw).raster_plan(dataset_path=dataset_path, target_label=t_label)
-    except Exception:
-        return []
+    return hr.HBOSerializer(raw).raster_plan(dataset_path=dataset_path, target_label=t_label)
 
 
-def _raster_requests_from_uspp(uspp_path, s_label, t_label):
-    out = []
+def _migration_requirements_from_uspp(uspp_path, s_label, t_label, profile):
+    from lib.lossiness import cardinality_loss_report, projection_loss_report
+    requests, losses, errors = [], [], []
+    needs_losses = any("object" in step.field_rekind.values() or step.schema for step in profile.steps)
+    hr = None
     with zipfile.ZipFile(uspp_path) as z:
-        try:
-            datasets = json.loads(z.read("datasets.json").decode("utf-8"))
-        except Exception:
-            return out
+        datasets = json.loads(z.read("datasets.json"))
         for path, info in datasets.items():
+            raster_scope = path in ("paint/document.bin", "paint/default_material.bin")
+            if not raster_scope and not needs_losses:
+                continue
+            data_file = info.get("data_file") or 'data/' + path.replace('/', '_').replace('\\', '_') + '.bin'
             if not info.get("is_hbo"):
+                with z.open(data_file) as probe:
+                    if probe.read(4) != struct.pack("<I", 0x1B7C2FDD):
+                        continue
+            raw = z.read(data_file)
+            if len(raw) < 12 or struct.unpack('<I', raw[:4])[0] != 0x1B7C2FDD:
                 continue
-            data_file = info.get("data_file")
-            if not data_file:
-                continue
-            try:
-                raw = z.read(data_file)
-            except Exception:
-                continue
-            out.extend(_hbo_raster_requests(raw, path, s_label, t_label))
-    return out
+            if hr is None:
+                hr = _bind_raster_target(s_label, t_label)
+            serializer = hr.HBOSerializer(raw)
+            if raster_scope:
+                requests.extend(serializer.raster_plan(dataset_path=path, target_label=t_label))
+            if needs_losses:
+                try:
+                    with contextlib.redirect_stdout(sys.stderr):
+                        cardinality, projection = serializer.analyze_migration_losses(dataset_path=path)
+                    losses.extend(cardinality_loss_report(cardinality, path))
+                    losses.extend(projection_loss_report(projection, path))
+                except ValueError as exc:
+                    errors.append(dict(dataset=path, message=str(exc)))
+    return requests, losses, errors
 
 
 def _read_native_version_and_hbo(spp_path):
@@ -230,29 +238,30 @@ def cmd_pack(args):
     from spp_extractor import SPPExtractor, emit_progress
     emit_progress(-1, "Reading project…")
     ex = SPPExtractor(args.input, verbose=args.verbose)
-    extraction = ex.extract(decode_hbo=False, skip_texture_cache=True)
-    emit_progress(0.10, "Compressing project…")
-    cv = extraction.metadata.get("painter_version") or {}
-    created = dict(cv) if cv.get("major") is not None else None
-    extra = {
-        "format_version": FORMAT_VERSION,
-        "tool_version": TOOL_VERSION,
-        "created_version": created,
-        "supports_native_upgrade": True,
-    }
-    if created:
-        extra["supported_versions"] = compute_supported_versions(ver_label(created["major"], created["minor"]))
-        print(f"Detected Painter v{source_revision_of(extra, extraction.metadata)}")
-    ex.save_as_uspp(
-        extraction,
-        args.output,
-        extra_manifest=extra,
-        raster_capture_dir=getattr(args, "raster_capture_dir", None),
-        raster_budget_bytes=(
-            int(args.raster_budget_mb) * 1024 * 1024
-            if getattr(args, "raster_budget_mb", None) is not None else None
-        ),
-    )
+    with ex.extract(decode_hbo=False) as extraction:
+        extraction.source_file = os.environ.get("USPP_SDK_SOURCE_NAME", extraction.source_file)
+        emit_progress(0.10, "Compressing project…")
+        cv = extraction.metadata.get("painter_version") or {}
+        created = dict(cv) if cv.get("major") is not None else None
+        extra = {
+            "format_version": FORMAT_VERSION,
+            "tool_version": TOOL_VERSION,
+            "created_version": created,
+            "supports_native_upgrade": True,
+        }
+        if created:
+            extra["supported_versions"] = compute_supported_versions(ver_label(created["major"], created["minor"]))
+            print(f"Detected Painter v{source_revision_of(extra, extraction.metadata)}")
+        ex.save_as_uspp(
+            extraction,
+            args.output,
+            extra_manifest=extra,
+            raster_capture_dir=getattr(args, "raster_capture_dir", None),
+            raster_budget_bytes=(
+                int(args.raster_budget_mb) * 1024 * 1024
+                if getattr(args, "raster_budget_mb", None) is not None else None
+            ),
+        )
     print(f"packed -> {args.output}")
     return 0
 
@@ -260,6 +269,9 @@ def cmd_pack(args):
 def cmd_convert(args):
     """One-shot .spp -> .spp: pack to an intermediate .uspp, then build for the target."""
     import tempfile
+    from lib.output import check_source_destination
+
+    check_source_destination(args.input, args.output)
 
     keep = getattr(args, "keep_uspp", None)
     if keep:
@@ -324,6 +336,7 @@ def cmd_plan(args):
     lost = []
     raster_requests = []
     raster_summary = {}
+    migration_errors = []
     if direction == "downgrade" and supported:
         from lib import migration_profile as mp
         from lib.lossiness import build_lossiness_report
@@ -334,20 +347,24 @@ def cmd_plan(args):
             from lib.shader_compat import OPENPBR_LOSS, uses_openpbr
             with zipfile.ZipFile(args.uspp) as zf:
                 datasets = json.loads(zf.read('datasets.json'))
-                for path in datasets:
+                for path, info in datasets.items():
                     if path.endswith('.shader') and '/.alg_meta/' not in path:
-                        payload = 'data/' + path.replace('/', '_').replace('\\', '_') + '.bin'
+                        payload = info.get('data_file') or 'data/' + path.replace('/', '_').replace('\\', '_') + '.bin'
                         if payload in zf.namelist() and uses_openpbr(zf.read(payload)):
                             lost.append(OPENPBR_LOSS)
                             break
-        raster_requests = _raster_requests_from_uspp(args.uspp, s_label, t_label)
+        raster_requests, migration_losses, migration_errors = _migration_requirements_from_uspp(args.uspp, s_label, t_label, profile)
+        lost.extend(migration_losses)
         raster_summary = summarize(load_raster_manifest(args.uspp), raster_requests)
 
     result = {
         "direction": direction,
         "supported": supported,
+        "blocked": bool(migration_errors),
+        "migration_errors": migration_errors,
         "lossy": bool(lost) or bool(raster_requests),
         "lost_features": lost,
+        "raster_requests": raster_requests,
         "source_version": s_label,
         "source_revision": source_revision_of(manifest, meta),
         "target_version": t_label,
@@ -441,8 +458,7 @@ def cmd_build(args):
         if snapped != t_label:
             print(f"v{t_label} requested -> building for v{snapped} (shares the v{snapped.split('.')[0]}.x format; opens in v{t_label} and newer)")
         os.environ["SPP_PROFILE"] = f"v{s_label}_to_v{t_label}"
-        # The member-allowlist filter uses the version the file will OPEN in (the requested
-        # target, incl. minor), not the snapped format boundary.
+        # Raster requirements use the requested target, including its minor revision.
         os.environ["SPP_TARGET_VERSION"] = t_label
         build_spp = _import_builder()
         ok = build_spp(args.uspp, args.output, verbose=args.verbose, target_major=t_major)

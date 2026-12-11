@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:uspp:schema:semantic-inspection:1.0",
+  "type": "object",
+  "required": ["schema_version", "kind", "status", "source_version", "concepts", "texture_stacks", "images", "streams", "coverage", "diagnostics"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "kind": {"const": "uspp-semantic-inspection"}, "status": {"enum": ["inspected", "partial"]},
+    "source_version": {"type": "object"},
+    "concepts": {"type": "array", "items": {"type": "object", "required": ["id", "kind", "type_name", "uid", "parent_id", "label", "provenance", "native_data", "interpreted_fields"], "properties": {"id": {"type": "string"}, "kind": {"type": "string"}, "type_name": {"type": ["string", "null"]}, "uid": {"type": ["integer", "null"]}, "parent_id": {"type": ["string", "null"]}, "provenance": {"type": "object", "required": ["dataset", "member", "offset", "field_path"]}, "native_data": {"const": "source_stream"}}}},
+    "texture_stacks": {"type": "array"}, "images": {"type": "array"}, "streams": {"type": "array"},
+    "coverage": {"type": "object", "required": ["concepts", "native_extensions", "unattempted_datasets", "opaque_datasets", "rendering", "complete_semantics"], "properties": {"complete_semantics": {"const": false}, "rendering": {"const": "not_evaluated"}}},
+    "diagnostics": {"type": "array", "items": {"type": "object", "required": ["code", "message", "category", "severity"]}}
+  },
+  "additionalProperties": false
+}

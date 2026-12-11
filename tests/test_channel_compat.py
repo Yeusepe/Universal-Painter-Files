@@ -119,9 +119,9 @@ class ChannelCompatibilityTests(unittest.TestCase):
         stream = io.BytesIO()
         serializer()._write_reg_value(stream, 16, ('string', raw), {}, 0)
         stream.seek(0)
-        self.assertEqual(serializer()._parse_v11_value(stream, 16, [], []), ('string', raw))
+        self.assertEqual(serializer()._parse_v11_value(stream, 16, []), ('string', raw))
         with self.assertRaisesRegex(ValueError, 'Unexpected EOF'):
-            serializer()._parse_v11_value(io.BytesIO(struct.pack('<I', 10) + b'x'), 16, [], [])
+            serializer()._parse_v11_value(io.BytesIO(struct.pack('<I', 10) + b'x'), 16, [])
 
 
 if __name__ == "__main__":

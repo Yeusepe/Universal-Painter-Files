@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:uspp:schema:captured-rasters:1.0",
+  "type": "object",
+  "required": ["schema_version", "kind", "status", "assets", "requests", "missing_requests", "skipped_requests", "diagnostics", "coverage", "rendered_equivalence"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "kind": {"const": "uspp-captured-rasters"},
+    "status": {"enum": ["success", "partial", "empty"]},
+    "assets": {"type": "array", "items": {"type": "object", "required": ["output_path", "actual_sha256", "actual_size", "declared_hash_verified"], "properties": {
+      "output_path": {"type": "string"}, "actual_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "actual_size": {"type": "integer", "minimum": 0}, "declared_hash_verified": {"type": "boolean"}
+    }}},
+    "requests": {"type": "array", "items": {"type": "object"}},
+    "missing_requests": {"type": "array", "items": {"type": "object"}},
+    "skipped_requests": {"type": "array", "items": {"type": "object"}},
+    "diagnostics": {"type": "array", "items": {"type": "object", "required": ["code", "message", "category", "severity"]}},
+    "coverage": {"const": "existing_captures_only"},
+    "rendered_equivalence": {"const": "not_evaluated"}
+  }
+}

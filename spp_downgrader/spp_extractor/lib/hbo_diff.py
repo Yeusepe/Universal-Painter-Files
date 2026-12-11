@@ -181,9 +181,9 @@ def diff(src_node, tgt_node, target_schema_types=None):
                 out.append(_d("FIELD_RETYPE", "field_retype", "HIGH", src_type=t,
                               field_name=f, from_code=from_code, to_code=to_code))
             else:
-                # unknown relationship (or no pairs): width-resize best effort + flag
+                # Unknown values or absent pairs do not establish a width-only change.
                 out.append(_d("FIELD_RETYPE", "field_retype",
-                              "HIGH" if not pr else "MEDIUM", src_type=t,
+                              "MEDIUM", src_type=t,
                               field_name=f, from_code=from_code, to_code=to_code))
 
         # --- container rekind: same-named field that changed object<->array

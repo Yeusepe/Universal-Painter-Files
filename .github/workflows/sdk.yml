@@ -1,0 +1,81 @@
+name: Archive SDK
+on:
+  push:
+  pull_request:
+jobs:
+  archive-core:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        python: ["3.10", "3.12"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      # The source suite includes image exporters; wheel acceptance checks a base install first.
+      - run: python -m pip install ".[images,armorpaint]"
+      - run: python -W error::ResourceWarning -m unittest discover -s tests/sdk -t tests -q
+      - run: python benchmarks/sdk_scale.py --payload-mib 8 --datasets 1000 --max-phase-seconds 60 --output sdk-scale.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sdk-scale-${{ matrix.os }}-py${{ matrix.python }}
+          path: sdk-scale.json
+          if-no-files-found: ignore
+      - run: python -m pip wheel . --no-deps -w dist
+      - run: python tests/sdk/test_installation.py "dist/*.whl"
+  native-engine:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --test tests/raster_capture.test.js
+      - run: python -m pip install ".[images]" -r requirements.txt "PySide6-Essentials==6.8.3"
+      - run: python -W error::ResourceWarning -m unittest discover -s tests -q
+      - run: python -m pip wheel . --no-deps -w dist
+      - run: python tests/sdk/test_installation.py "dist/*.whl"
+  material-export:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install ".[materialx,editing,images]"
+      - run: python -W error::ResourceWarning -m unittest discover -s tests/sdk -t tests -q
+  native-abi:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - run: python -m pip install . -r requirements.txt
+      - run: python -m pip wheel . --no-deps -w dist
+      - run: cmake -S native -B build/native "-DPython3_ROOT_DIR=${{ env.pythonLocation }}" "-DUSPP_SDK_WHEEL=${{ github.workspace }}/dist/universal_spp_sdk-0.1.0.dev0-py3-none-any.whl"
+      - run: cmake --build build/native --config Release
+      - run: cpack --config build/native/CPackConfig.cmake -C Release -B dist/native
+      - run: python tests/native/test_native.py --package "dist/native/*.zip"

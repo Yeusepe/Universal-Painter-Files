@@ -27,7 +27,6 @@
   },
 
   "blacklist": [
-    "BakingCommonParameters",
     "bloomParametersV2",
     "colorCorrectionParametersV2",
     "colorGradingParametersV2",
@@ -68,6 +67,5 @@
   },
 
   "schema_file": "v10_schema.json",
-  "baking_schema_file": "v10_baking_schema.json",
-  "defaults_file": "v10_defaults.json"
+  "baking_schema_file": "v10_baking_schema.json"
 }

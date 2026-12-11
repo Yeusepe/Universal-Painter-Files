@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:uspp:schema:conversion-result:1.0",
+  "type": "object",
+  "required": ["status", "output", "sha256", "size", "plan_id", "details", "stdout", "stderr"],
+  "properties": {
+    "status": {"const": "success"}, "output": {"type": "string"},
+    "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "size": {"type": "integer", "minimum": 0},
+    "plan_id": {"type": ["string", "null"], "pattern": "^[a-f0-9]{64}$"},
+    "details": {"type": "object"}, "stdout": {"type": "string"}, "stderr": {"type": "string"}
+  },
+  "additionalProperties": false
+}

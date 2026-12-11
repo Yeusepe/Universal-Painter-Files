@@ -23,6 +23,5 @@
   "field_retype": {},
   "baking_tweak_rename": {},
   "baking_baker_id_rename": {},
-  "schema_file": "v9_schema.json",
-  "defaults_file": "v9_defaults.json"
+  "schema_file": "v9_schema.json"
 }

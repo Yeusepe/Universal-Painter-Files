@@ -1,8 +1,5 @@
-"""Running-Painter-version detection. parse_label() is pure/testable; detect_running()
-is defensive: the substance_painter.application module is absent on some builds, so we
-fall back to parsing the version from the Painter install path (the plugin runs inside
-Painter, so substance_painter.__file__ / sys.executable point into the versioned
-install dir, e.g. '...\\Adobe Substance 3D Painter v12.1\\...')."""
+"""Running-Painter revision from its application or JavaScript API."""
+import importlib
 import re
 import sys
 
@@ -20,17 +17,6 @@ def parse_label(s):
         return None
     major = nums[0]
     minor = nums[1] if len(nums) > 1 else 0
-    return f"{major}.{minor}" if minor else str(major)
-
-
-def label_from_path(path):
-    """'...\\Adobe Substance 3D Painter v12.1\\...' -> '12.1'; '...Painter v10\\' -> '10'."""
-    if not path:
-        return None
-    m = re.search(r"Painter\s*v?(\d+)(?:\.(\d+))?", str(path), re.IGNORECASE)
-    if not m:
-        return None
-    major, minor = int(m.group(1)), int(m.group(2) or 0)
     return f"{major}.{minor}" if minor else str(major)
 
 
@@ -70,9 +56,8 @@ def running_binary():
 
 def detect_running():
     """-> 'major.minor' label for the running Painter, or None."""
-    # 1) API, where present (module is absent on some builds).
+    # Painter 8.3 introduced the Python application version API.
     try:
-        import importlib
         app = importlib.import_module("substance_painter.application")
         for getter in ("version_info", "version"):
             fn = getattr(app, getter, None)
@@ -82,12 +67,9 @@ def detect_running():
                     return label
     except Exception:
         pass
-    # 2) Parse from the Painter install path (reliable across all versions).
+    # Older releases such as 8.1.1 expose the version through JavaScript.
     try:
-        import substance_painter
-        label = label_from_path(getattr(substance_painter, "__file__", None))
-        if label:
-            return label
+        js = importlib.import_module("substance_painter.js")
+        return parse_label(js.evaluate("alg.version.painter"))
     except Exception:
-        pass
-    return label_from_path(sys.executable)
+        return None

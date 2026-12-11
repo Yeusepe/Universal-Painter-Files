@@ -1,0 +1,563 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:uspp:schema:export-plan:1.0",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "kind",
+    "plan_id",
+    "status",
+    "converter",
+    "provider",
+    "source",
+    "scope",
+    "policies",
+    "images",
+    "features",
+    "losses",
+    "diagnostics"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "kind": {
+      "const": "uspp-export-plan"
+    },
+    "plan_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "status": {
+      "enum": [
+        "ready",
+        "blocked"
+      ]
+    },
+    "converter": {
+      "type": "object",
+      "required": [
+        "id",
+        "version"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+        },
+        "version": {
+          "type": "string"
+        }
+      }
+    },
+    "provider": {
+      "type": "object"
+    },
+    "source": {
+      "$ref": "#/$defs/source"
+    },
+    "scope": {
+      "type": "object"
+    },
+    "policies": {
+      "$ref": "#/$defs/policies"
+    },
+    "images": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/image"
+      }
+    },
+    "features": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "feature",
+          "disposition",
+          "evidence"
+        ],
+        "properties": {
+          "feature": {
+            "type": "string"
+          },
+          "disposition": {
+            "enum": [
+              "preserved",
+              "translated",
+              "baked",
+              "approximated",
+              "omitted",
+              "blocked"
+            ]
+          },
+          "evidence": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "losses": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "diagnostics": {
+      "type": "array",
+      "items": {
+        "$ref": "urn:uspp:schema:inspection:1.0#/$defs/diagnostic"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "converter": {
+            "properties": {
+              "id": {
+                "enum": [
+                  "texture-bundle",
+                  "materialx"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "scope": {
+            "$ref": "#/$defs/scope"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "converter": {
+            "properties": {
+              "id": {
+                "const": "dataset-csv"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "scope": {
+            "$ref": "#/$defs/datasetCsvScope"
+          },
+          "images": {
+            "maxItems": 0
+          },
+          "provider": {
+            "maxProperties": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "converter": {
+            "properties": {
+              "id": {
+                "const": "resource-bundle"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "scope": {
+            "$ref": "urn:uspp:schema:resource-bundle:1.0#/$defs/scope"
+          },
+          "images": {
+            "maxItems": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "converter": {
+            "properties": {
+              "id": {
+                "const": "embedded-png"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "scope": {
+            "$ref": "urn:uspp:schema:native-image:1.0#/$defs/scope"
+          },
+          "images": {
+            "maxItems": 0
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "datasetCsvScope": {
+      "type": "object",
+      "properties": {
+        "datasets": {
+          "default": null,
+          "type": [
+            "array",
+            "null"
+          ],
+          "uniqueItems": true,
+          "items": {
+            "type": "string"
+          }
+        },
+        "columns": {
+          "default": ["path", "data_file", "size", "metadata"],
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "path",
+              "data_file",
+              "size",
+              "metadata"
+            ]
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "source": {
+      "type": "object",
+      "required": [
+        "sha256",
+        "size"
+      ],
+      "properties": {
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "scope": {
+      "type": "object",
+      "required": [
+        "dataset",
+        "material_index",
+        "stack_index",
+        "channels"
+      ],
+      "properties": {
+        "dataset": {
+          "type": "string",
+          "minLength": 1
+        },
+        "material_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "stack_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "channels": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "enum": ["base_color", "roughness", "metallic", "height", "normal"]
+          }
+        },
+        "tiles": {
+          "default": [null],
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "anyOf": [
+            {"const": [null]},
+            {"items": {"type": "integer", "minimum": 1001, "maximum": 1999}}
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "image": {
+      "type": "object",
+      "required": [
+        "channel",
+        "tile",
+        "sha256",
+        "size",
+        "path",
+        "image",
+        "interpretation",
+        "provenance"
+      ],
+      "properties": {
+        "channel": {
+          "type": "string"
+        },
+        "tile": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "path": {
+          "type": "string"
+        },
+        "image": {
+          "type": "object",
+          "required": [
+            "width",
+            "height",
+            "bit_depth",
+            "color_type",
+            "components",
+            "has_alpha"
+          ]
+        },
+        "interpretation": {
+          "type": "object",
+          "required": [
+            "sha256",
+            "color_space",
+            "alpha_mode",
+            "evidence"
+          ],
+          "properties": {
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+            },
+            "color_space": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "\\S"
+            },
+            "alpha_mode": {
+              "enum": [
+                "opaque",
+                "straight",
+                "premultiplied"
+              ]
+            },
+            "normal_convention": {
+              "default": null,
+              "enum": [
+                null,
+                "opengl",
+                "directx"
+              ]
+            },
+            "component": {
+              "default": null,
+              "enum": [
+                null,
+                "r",
+                "g",
+                "b",
+                "a",
+                "luminance"
+              ]
+            },
+            "evidence": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "pattern": "\\S"
+            }
+          },
+          "additionalProperties": false
+        },
+        "provenance": {
+          "type": "object"
+        }
+      },
+      "additionalProperties": false
+    },
+    "policies": {
+      "type": "object",
+      "required": [
+        "archive",
+        "decode",
+        "export"
+      ],
+      "properties": {
+        "archive": {
+          "$ref": "#/$defs/archivePolicy"
+        },
+        "decode": {
+          "$ref": "#/$defs/decodePolicy"
+        },
+        "export": {
+          "$ref": "#/$defs/exportPolicy"
+        }
+      },
+      "additionalProperties": false
+    },
+    "archivePolicy": {
+      "type": "object",
+      "required": [
+        "max_archive_bytes",
+        "max_directory_bytes",
+        "max_entries",
+        "max_member_bytes",
+        "max_total_bytes",
+        "max_read_bytes",
+        "max_json_bytes",
+        "max_json_depth",
+        "max_export_bytes"
+      ],
+      "properties": {
+        "max_archive_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_directory_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_entries": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_member_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_total_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_read_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_json_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_json_depth": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_export_bytes": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "decodePolicy": {
+      "type": "object",
+      "required": [
+        "max_bytes",
+        "max_depth",
+        "max_nodes",
+        "max_items",
+        "max_string_bytes",
+        "max_types",
+        "max_milliseconds"
+      ],
+      "properties": {
+        "max_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128
+        },
+        "max_nodes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_items": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_string_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_types": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_milliseconds": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "exportPolicy": {
+      "type": "object",
+      "required": [
+        "max_images",
+        "max_image_bytes",
+        "max_total_image_bytes",
+        "max_image_pixels",
+        "max_output_bytes",
+        "max_milliseconds"
+      ],
+      "properties": {
+        "max_images": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_image_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_total_image_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_image_pixels": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_output_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_milliseconds": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

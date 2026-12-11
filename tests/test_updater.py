@@ -1,17 +1,24 @@
 import importlib.util
+import io
+import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
 UPDATER_PATH = ROOT / "universal_spp_plugin" / "lib" / "updater.py"
-SPEC = importlib.util.spec_from_file_location("uspp_updater", UPDATER_PATH)
-updater = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(updater)
+SPEC = importlib.util.spec_from_file_location("uspp_plugin_lib", UPDATER_PATH.with_name("__init__.py"))
+plugin_lib = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = plugin_lib
+SPEC.loader.exec_module(plugin_lib)
+updater = importlib.import_module("uspp_plugin_lib.updater")
 
 
 def make_zip(path, entries):
@@ -25,6 +32,15 @@ class VersionTests(unittest.TestCase):
         self.assertGreater(updater.compare_versions("v0.1.10", "0.1.9"), 0)
         self.assertEqual(updater.compare_versions("v0.1.7", "0.1.7"), 0)
         self.assertLess(updater.compare_versions("0.1.6", "0.1.7"), 0)
+
+    def test_prerelease_development_and_postrelease_ordering(self):
+        versions = ["0.1.16.dev1", "0.1.16-alpha.1", "0.1.16-beta.1", "0.1.16-rc.1", "0.1.16", "0.1.16.post1"]
+        for left, right in zip(versions, versions[1:]):
+            with self.subTest(left=left, right=right):
+                self.assertLess(updater.compare_versions(left, right), 0)
+        self.assertEqual(updater.compare_versions("v0.1.16", "0.1.16.0"), 0)
+        with self.assertRaises(updater.UpdateError):
+            updater.compare_versions("release-16-experimental", "0.1.16")
 
 
 class ReleaseParsingTests(unittest.TestCase):
@@ -41,17 +57,33 @@ class ReleaseParsingTests(unittest.TestCase):
             "0.2.0-beta.1",
         )
 
+    def test_invalid_tags_are_skipped_and_final_beats_its_release_candidate(self):
+        releases = [{"tag_name": tag} for tag in ("release-99-test", "v0.1.16-rc.1", "v0.1.16", "v0.1.17.dev1")]
+        self.assertEqual(updater.release_version(updater.select_latest_release(releases)), "0.1.16")
+        self.assertEqual(updater.release_version(updater.select_latest_release(releases, include_prereleases=True)), "0.1.17.dev1")
+        self.assertEqual(updater.release_version(updater.select_latest_release(releases[:3], include_prereleases=True)), "0.1.16")
+        self.assertIsNone(updater.select_latest_release([{"tag_name": "release-99-test"}]))
+
+    def test_release_candidate_user_is_offered_the_final_update(self):
+        release = {"tag_name": "v0.1.16", "assets": [{"name": "universal_spp_plugin-0.1.16.zip",
+            "browser_download_url": "https://example.test/final.zip", "digest": "sha256:" + "A" * 64}]}
+        with mock.patch.object(updater.urllib.request, "urlopen", side_effect=lambda *args, **kwargs: io.BytesIO(json.dumps([release]).encode("utf-8"))):
+            self.assertEqual(updater.get_latest_update("0.1.16-rc.1").version, "0.1.16")
+            self.assertIsNone(updater.get_latest_update("0.1.16"))
+
     def test_builds_update_info_with_checksum(self):
         sha = "A" * 64
         release = {
             "tag_name": "v0.1.8",
             "name": "Universal SPP v0.1.8",
             "html_url": "https://example.test/releases/v0.1.8",
-            "body": f"SHA-256: `{sha}`",
+            "body": f"{'B' * 64}  unrelated.zip\n{sha}  universal_spp_plugin-0.1.8.zip",
             "assets": [
+                {"name": "unrelated.zip", "digest": "sha256:" + "B" * 64},
                 {
                     "name": "universal_spp_plugin-0.1.8.zip",
                     "browser_download_url": "https://example.test/plugin.zip",
+                    "digest": "sha256:" + sha,
                 }
             ],
         }
@@ -60,19 +92,23 @@ class ReleaseParsingTests(unittest.TestCase):
         self.assertEqual(info.asset_name, "universal_spp_plugin-0.1.8.zip")
         self.assertEqual(info.sha256, sha.lower())
 
+    def test_missing_or_invalid_selected_digest_never_uses_another_asset_or_release_text(self):
+        name = "universal_spp_plugin-0.1.8.zip"
+        for digest in (None, "", "sha256:short", "sha512:" + "A" * 64):
+            with self.subTest(digest=digest), self.assertRaisesRegex(updater.UpdateError, "SHA-256 digest"):
+                updater.update_info_from_release({"tag_name": "v0.1.8", "body": "A" * 64,
+                    "assets": [{"name": "other.zip", "digest": "sha256:" + "A" * 64},
+                               {"name": name, "browser_download_url": "https://example.test/plugin.zip", "digest": digest}]})
+
     def test_missing_release_asset_is_an_error(self):
         release = {"tag_name": "v0.1.8", "assets": []}
         with self.assertRaises(updater.UpdateError):
             updater.update_info_from_release(release)
 
-    def test_fetch_releases_rejects_api_error_payload(self):
-        original = updater.request_json
-        updater.request_json = lambda url, timeout=10: {"message": "rate limited"}
-        try:
+    def test_latest_update_rejects_api_error_payload(self):
+        with mock.patch.object(updater.urllib.request, "urlopen", return_value=io.BytesIO(b'{"message":"rate limited"}')):
             with self.assertRaises(updater.UpdateError):
-                updater.fetch_releases()
-        finally:
-            updater.request_json = original
+                updater.get_latest_update()
 
 
 class SettingsTests(unittest.TestCase):
@@ -165,6 +201,141 @@ class ZipValidationTests(unittest.TestCase):
 
 
 class InstallTests(unittest.TestCase):
+    def test_interrupted_replacement_restores_original_or_retains_its_backup(self):
+        for interrupted in ("install", "rollback"):
+            with self.subTest(interrupted=interrupted), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "universal_spp_plugin"
+                root.mkdir()
+                (root / "__init__.py").write_bytes(b"original plugin")
+                archive = Path(tmp) / "update.zip"
+                make_zip(archive, {"universal_spp_plugin/__init__.py": b"new plugin"})
+                copies = []
+                def copy(source, destination):
+                    copies.append(source)
+                    if len(copies) == 2:
+                        if interrupted == "install":
+                            raise KeyboardInterrupt()
+                        raise OSError("replacement failed")
+                    if len(copies) == 3 and interrupted == "rollback":
+                        raise KeyboardInterrupt()
+                    return shutil.copytree(source, destination)
+                expected = KeyboardInterrupt if interrupted == "install" else updater.UpdateError
+                with self.assertRaises(expected):
+                    updater.install_zip(archive, plugin_root=root, temp_dir=tmp, copytree_func=copy)
+                if interrupted == "install":
+                    self.assertEqual((root / "__init__.py").read_bytes(), b"original plugin")
+                    self.assertEqual(list(Path(tmp).glob("uspp_plugin_backup_*")), [])
+                else:
+                    backup = next(Path(tmp).glob("uspp_plugin_backup_*/universal_spp_plugin"))
+                    self.assertEqual((backup / "__init__.py").read_bytes(), b"original plugin")
+                self.assertEqual(list(Path(tmp).glob("uspp_update_install_*")), [])
+
+    def test_packaged_updater_uses_bundled_parser_without_site_packages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            installed = base / "universal_spp_plugin"
+            installed.mkdir()
+            (installed / "__init__.py").write_text("# original\n", encoding="utf-8")
+            archive = base / "plugin.zip"
+            with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
+                for path in UPDATER_PATH.parents[1].rglob("*"):
+                    if path.is_file() and "bin" not in path.parts and "__pycache__" not in path.parts and path.suffix != ".pyc":
+                        output.write(path, path.relative_to(UPDATER_PATH.parents[2]))
+            updater.install_zip(archive, plugin_root=installed)
+            script = """import importlib.util, importlib, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location('installed_plugin_lib', root / 'lib' / '__init__.py')
+package = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = package
+spec.loader.exec_module(package)
+updater = importlib.import_module('installed_plugin_lib.updater')
+assert updater.compare_versions('0.1.16-rc.1', '0.1.16') < 0
+assert 'packaging' not in sys.modules
+assert str(root) in sys.modules[updater.Version.__module__].__file__
+assert all((root / 'lib' / '_vendor' / 'packaging' / name).is_file() for name in ('LICENSE', 'LICENSE.BSD', 'LICENSE.APACHE'))
+"""
+            result = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", script, str(installed)],
+                cwd=base, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_update_owns_partial_download_until_every_failure_exits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "universal_spp_plugin"
+            root.mkdir()
+            (root / "__init__.py").write_text("# original\n", encoding="utf-8")
+            archive = Path(tmp) / "update.zip"
+            make_zip(archive, {"universal_spp_plugin/__init__.py": "# new\n"})
+            info = updater.UpdateInfo("0.1.8", "v0.1.8", "Update", "", archive.name,
+                                      "https://example.test/update.zip", sha256=updater.sha256_file(archive))
+            for stage in ("download", "verification", "progress", "installation", "interrupt"):
+                with self.subTest(stage=stage):
+                    info.sha256 = "0" * 64 if stage == "verification" else updater.sha256_file(archive)
+                    downloads = []
+                    def download(url, path, **kwargs):
+                        downloads.append(Path(path))
+                        shutil.copyfile(archive, path)
+                        if stage == "download":
+                            raise OSError("interrupted download")
+                        if stage == "interrupt":
+                            raise KeyboardInterrupt()
+                    def progress(*args):
+                        if stage == "progress":
+                            raise RuntimeError("closed dialog")
+                    with mock.patch.object(updater, "_download_url", side_effect=download), \
+                         mock.patch.object(updater, "install_zip", side_effect=OSError("install failed")) as install:
+                        with self.assertRaises((OSError, updater.UpdateError, RuntimeError, KeyboardInterrupt)):
+                            updater.install_update(info, plugin_root=root, progress=progress)
+                    self.assertEqual(install.call_count, int(stage == "installation"))
+                    self.assertEqual(len(downloads), 1)
+                    self.assertFalse(downloads[0].parent.exists())
+                    self.assertEqual((root / "__init__.py").read_text("utf-8"), "# original\n")
+                    self.assertEqual(archive.read_bytes()[:2], b"PK")
+
+    def test_successful_update_installs_before_disposing_its_download(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "universal_spp_plugin"
+            root.mkdir()
+            (root / "__init__.py").write_text("# old\n", encoding="utf-8")
+            archive = Path(tmp) / "update.zip"
+            make_zip(archive, {"universal_spp_plugin/__init__.py": "# new\n"})
+            info = updater.update_info_from_release({"tag_name": "v0.1.8", "body": "0" * 64,
+                "assets": [{"name": "other.zip", "digest": "sha256:" + "0" * 64},
+                           {"name": "universal_spp_plugin-0.1.8.zip", "browser_download_url": "https://example.test/update.zip",
+                            "digest": "sha256:" + updater.sha256_file(archive)}]})
+            downloads = []
+            def download(url, path, **kwargs):
+                downloads.append(Path(path))
+                shutil.copyfile(archive, path)
+            with mock.patch.object(updater, "_download_url", side_effect=download):
+                self.assertTrue(updater.install_update(info, plugin_root=root))
+            self.assertEqual((root / "__init__.py").read_text("utf-8"), "# new\n")
+            self.assertFalse(downloads[0].parent.exists())
+
+    def test_failed_rollback_preserves_the_reported_recovery_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "universal_spp_plugin"
+            root.mkdir()
+            (root / "__init__.py").write_text("# old\n", encoding="utf-8")
+            archive = Path(tmp) / "update.zip"
+            make_zip(archive, {"universal_spp_plugin/__init__.py": "# new\n"})
+            calls = []
+
+            def fail_install_and_rollback(source, destination):
+                calls.append(source)
+                if len(calls) > 1:
+                    raise OSError("copy failed")
+                return shutil.copytree(source, destination)
+
+            with self.assertRaisesRegex(updater.UpdateError, "Backup is at") as caught:
+                updater.install_zip(archive, plugin_root=root, temp_dir=tmp,
+                                    copytree_func=fail_install_and_rollback)
+            backups = list(Path(tmp).glob("uspp_plugin_backup_*/universal_spp_plugin"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual((backups[0] / "__init__.py").read_text(encoding="utf-8"), "# old\n")
+            self.assertIn(str(backups[0]), str(caught.exception))
+            self.assertEqual(list(Path(tmp).glob("uspp_update_install_*")), [])
+
     def test_install_replaces_plugin_folder(self):
         with tempfile.TemporaryDirectory() as tmp:
             plugin_root = os.path.join(tmp, "universal_spp_plugin")

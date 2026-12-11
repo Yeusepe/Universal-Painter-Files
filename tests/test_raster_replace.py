@@ -1,3 +1,4 @@
+import copy
 import sys
 import struct
 from pathlib import Path
@@ -63,6 +64,29 @@ def int_field(o, name):
 
 
 class RasterReplaceTests(unittest.TestCase):
+    def test_native_channel_representation_controls_mask_lookup(self):
+        for code, values in ((9, (0, 7, 13, 64)), (21, (1, 128, 8192, 1 << 14))):
+            with self.subTest(code=code):
+                root = channel_doc(*values)
+                material = rr._object_array_from_field(root, 'materials')[0]
+                stack = rr._object_array_from_field(material, 'stacks')[0]
+                channels = rr._object_array_from_field(stack, 'channels')
+                for channel, value in zip(channels, values):
+                    channel[1][:] = [field('type', pvalue(value, code), code)]
+                lookup = rr._channel_mask_lookup(root)
+                self.assertEqual(list(lookup.values()), [1, 128, 8192, 1 << 14])
+                for index, expected in enumerate((1, 128, 8192, 1 << 14)):
+                    entry = dict(material_index=0, stack_index=0, channel_index=index)
+                    self.assertEqual(rr._entry_channel_mask(entry, lookup), expected)
+
+        root = channel_doc(0, 3, 1)
+        material = rr._object_array_from_field(root, 'materials')[0]
+        stack = rr._object_array_from_field(material, 'stacks')[0]
+        channels = rr._object_array_from_field(stack, 'channels')
+        for channel, code, value in zip(channels, (21, 21, 12), (0, 3, 1)):
+            channel[1][:] = [field('type', pvalue(value, code), code)]
+        self.assertEqual(rr._channel_mask_lookup(root), {})
+
     def test_capture_channel_names_override_mapexport_array_indexes(self):
         lookup = {(0, 0, 0): 1}
 
@@ -486,7 +510,7 @@ class RasterReplaceTests(unittest.TestCase):
             [(0, 0), (1, 0)],
         )
 
-    def test_masked_effect_overlays_are_separate_toggleable_groups(self):
+    def test_composited_effect_overlays_cannot_be_masked_again(self):
         original_children = [
             obj("DataLayerColor", [
                 field("uid", prim(12, 40), 12),
@@ -555,41 +579,10 @@ class RasterReplaceTests(unittest.TestCase):
              "label": "Iris Left Override"},
         ]
 
-        root, stats = rr.apply_raster_replacements(
-            root, replacements, requests=requests
-        )
-
-        self.assertEqual(stats["effect_overlays_replaced"], 2)
-        material = root[1][0][2][1][1][0][1]
-        stack_obj = get_field(material, "stacks")[2][1][1][0][1]
-        items = get_field(get_field(stack_obj, "stack")[2][1], "items")[2][1][1]
-        self.assertEqual(len(items), 1)
-        self.assertEqual(get_field(items[0][1], "label")[2][1], b"Original Eyes")
-        eyes = items[0][1]
-        effects = get_field(get_field(eyes, "subStack")[2][1], "items")[2][1][1]
-        self.assertEqual(
-            [get_field(effect[1], "label")[2][1] for effect in effects],
-            [b"Before", b"Iris Right Override", b"Iris Left Override", b"After"],
-        )
-        self.assertEqual(int_field(effects[1][1], "uid"), 50)
-        self.assertEqual(int_field(effects[2][1], "uid"), 51)
-        self.assertEqual(int_field(effects[1][1], "enabled"), 0)
-        self.assertEqual(int_field(effects[1][1], "GUIcollapsedState"), 1)
-        for effect, expected_mask in zip(
-                effects[1:3], (b"/right-mask", b"/left-mask")):
-            children = get_field(
-                get_field(effect[1], "subStack")[2][1], "items"
-            )[2][1][1]
-            self.assertEqual(len(children), 1)
-            child = children[0][1]
-            fill = get_field(get_field(child, "actions")[2][1], "items")[2][1][1][0][1]
-            self.assertEqual(int_field(fill, "projection"), 0)
-            mask_fill = get_field(
-                get_field(child, "maskActions")[2][1], "items"
-            )[2][1][1][0][1]
-            mask_source = get_field(mask_fill, "sources")[2][1][1][0][1]
-            bitmap = get_field(mask_source, "bitmap")[2][1]
-            self.assertEqual(get_field(bitmap, "urlToBitmapRes")[2][1], expected_mask)
+        original = copy.deepcopy(root)
+        with self.assertRaisesRegex(ValueError, "already contain the mask"):
+            rr.apply_raster_replacements(root, replacements, requests=requests)
+        self.assertEqual(root, original)
 
     def test_legacy_channel_name_mapping_is_conservative(self):
         root = obj("DataLayerColor", [

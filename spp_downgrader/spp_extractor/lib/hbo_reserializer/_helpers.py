@@ -1,8 +1,29 @@
 """HelperMixin for HBOSerializer (see serializer.py). Split out for organization."""
 import struct
+from collections import Counter
+from . import runtime
 
 
 class HelperMixin:
+    def _iter_native_fields(self, obj, path=(), source=True):
+        """Walk fields by stable name/occurrence paths, retaining synthetic ancestry."""
+        if obj[1] is None:
+            return
+        occurrences = Counter()
+        for index, field in enumerate(obj[1]):
+            name = field[0]
+            here = path + (name, occurrences[name])
+            occurrences[name] += 1
+            native = source and not (len(field) == 4 and field[3] is None)
+            yield here, obj[1], index, native
+            value = field[2]
+            if value[0] == 'object':
+                yield from self._iter_native_fields(value[1], here, native)
+            elif value[0] == 'array' and value[1][0] == 'object':
+                for item_index, item in enumerate(value[1][1]):
+                    if item[0] == 'object':
+                        yield from self._iter_native_fields(item[1], here + (item_index,), native)
+
     V10_SOURCE_FIELD_ORDER = {
         name: index for index, name in enumerate((
             "channelTypes", "color", "opacity", "uid", "tags", "uvGrid",
@@ -67,9 +88,9 @@ class HelperMixin:
         obj_def = self.type_map.get(obj_name)
         if not obj_def:
             return None
-        for m in obj_def.members:
-            if m.name == field_name:
-                return m.type_code
+        for name, type_code in obj_def['members']:
+            if name == field_name:
+                return type_code
         return None
 
     def _find_field_index(self, fields, name):
@@ -84,11 +105,13 @@ class HelperMixin:
             return None
         return fields[idx]
 
-    def _set_field(self, fields, name, type_code, value, overridden=False):
+    def _set_field(self, fields, name, type_code, value, overridden=None):
         idx = self._find_field_index(fields, name)
         if idx is None:
             fields.append((name, type_code, value, overridden))
         else:
+            if overridden is None:
+                overridden = fields[idx][3] if len(fields[idx]) == 4 else False
             fields[idx] = (name, type_code, value, overridden)
 
     def _set_field_simple(self, fields, name, type_code, value):
@@ -117,6 +140,16 @@ class HelperMixin:
         indexed = list(enumerate(fields))
         indexed.sort(key=lambda item: (order_index.get(item[1][0], 1_000_000), item[0]))
         return [item[1] for item in indexed]
+
+    def _target_primitive_size(self, type_code):
+        sizes = self.PRIMITIVE_SIZES
+        if runtime.PROFILE.data.get('target_format', 'inline') == 'inline':
+            from lib.hbo_decode import INLINE_SIZES
+            sizes = INLINE_SIZES
+        size = sizes.get(type_code)
+        if size is None:
+            raise ValueError(f"Unknown target primitive width for code {type_code}")
+        return size
 
     def _pack_primitive(self, type_code, value):
         size = self.FIELD_PRIMITIVE_SIZES.get(type_code, 0)

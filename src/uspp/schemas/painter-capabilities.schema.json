@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:uspp:schema:painter-capabilities:1.0",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "kind",
+    "request_id",
+    "pid",
+    "executable",
+    "application_version",
+    "python_api_version",
+    "project_open",
+    "project_path",
+    "project_busy",
+    "project_unsaved",
+    "api",
+    "configured_executable",
+    "transport",
+    "capture_tested"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "kind": {
+      "const": "uspp-painter-capabilities"
+    },
+    "request_id": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{32}$"
+    },
+    "pid": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "executable": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32768
+    },
+    "application_version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32768
+    },
+    "python_api_version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32768
+    },
+    "project_open": {
+      "type": "boolean"
+    },
+    "project_busy": {
+      "type": "boolean"
+    },
+    "project_unsaved": {
+      "type": "boolean"
+    },
+    "project_path": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 32768
+    },
+    "api": {
+      "type": "object",
+      "required": [
+        "texture_export",
+        "texture_inventory",
+        "javascript"
+      ],
+      "additionalProperties": {
+        "type": "boolean"
+      },
+      "maxProperties": 3
+    },
+    "configured_executable": {
+      "type": "object",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "transport": {
+      "const": "loopback_remote_scripting"
+    },
+    "capture_tested": {
+      "const": false
+    }
+  },
+  "additionalProperties": false
+}

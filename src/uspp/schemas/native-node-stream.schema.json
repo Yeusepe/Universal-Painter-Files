@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:uspp:schema:native-node-stream:1.0",
+  "type": "object",
+  "required": ["kind", "schema_version", "status", "tree", "raw_source", "records", "record_count"],
+  "properties": {
+    "kind": {"const": "uspp-native-node-stream"},
+    "schema_version": {"const": "1.0"},
+    "status": {"enum": ["decoded", "invalid", "unsupported", "limited", "not_hbo"]},
+    "tree": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/reference"}]},
+    "raw_source": {"$ref": "urn:uspp:schema:decoded-stream:1.0#/properties/raw_source"},
+    "records": {"type": ["string", "null"], "pattern": "^dataset-[0-9]+\\.jsonl\\.gz$"},
+    "record_count": {"type": "integer", "minimum": 0}
+  },
+  "$defs": {
+    "reference": {"type": "object", "required": ["node_id"], "properties": {
+      "node_id": {"type": "integer", "minimum": 1}
+    }},
+    "record": {"type": "object", "required": ["id", "node"], "properties": {
+      "id": {"type": "integer", "minimum": 1},
+      "node": {"type": "object", "required": ["kind", "offset"], "properties": {
+        "kind": {"enum": ["object", "array", "primitive", "string", "null"]},
+        "offset": {"type": "integer", "minimum": 0},
+        "type_name": {"$ref": "urn:uspp:schema:decoded-stream:1.0#/$defs/name"},
+        "raw": {"$ref": "urn:uspp:schema:decoded-stream:1.0#/$defs/binary"},
+        "items": {"type": "array", "items": {"$ref": "#/$defs/reference"}},
+        "fields": {"type": "array", "items": {"allOf": [
+          {"$ref": "urn:uspp:schema:decoded-stream:1.0#/$defs/fieldDefinition"},
+          {"required": ["value"], "properties": {"value": {"$ref": "#/$defs/reference"}}}
+        ]}}
+      }}
+    }}
+  }
+}

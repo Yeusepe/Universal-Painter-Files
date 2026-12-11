@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:uspp:schema:raster-manifest:1.0",
+  "type": "object",
+  "required": ["version"],
+  "properties": {
+    "version": {"const": 1},
+    "requests": {"type": "array", "items": {
+      "type": "object", "required": ["id"], "properties": {"id": {"type": "string", "minLength": 1}}
+    }},
+    "skipped_requests": {"type": "array", "items": {"type": "object"}},
+    "warnings": {"type": "array"},
+    "assets": {"type": "array", "items": {
+      "type": "object", "required": ["archive_path"],
+      "properties": {
+        "archive_path": {"type": "string", "minLength": 1},
+        "request_id": {"type": ["string", "null"]},
+        "sha256": {"type": ["string", "null"], "pattern": "^[0-9a-fA-F]{64}$"},
+        "size": {"type": ["integer", "null"], "minimum": 0}
+      },
+      "additionalProperties": true
+    }}
+  },
+  "additionalProperties": true
+}

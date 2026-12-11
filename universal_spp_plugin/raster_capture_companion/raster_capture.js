@@ -2,15 +2,22 @@ var _captureOptions = {}
 
 function _readJson(path) {
   var f = alg.fileIO.open(path, "r")
-  var text = f.readAll()
-  f.close()
+  var text
+  try {
+    text = f.readAll()
+  } finally {
+    f.close()
+  }
   return JSON.parse(text)
 }
 
 function _writeJson(path, obj) {
   var f = alg.fileIO.open(path, "w")
-  f.write(JSON.stringify(obj, null, 2))
-  f.close()
+  try {
+    f.write(JSON.stringify(obj, null, 2))
+  } finally {
+    f.close()
+  }
 }
 
 function _dir(path) {
@@ -69,7 +76,7 @@ function _exportConfig(kind, channel) {
   var conf = {
     padding: _captureOptions.padding === "infinite" ? "Infinite" : "Transparent",
     dilation: 0,
-    bitDepth: kind === "mask" ? 8 : 8,
+    bitDepth: 8,
     keepAlpha: true
   }
   if (kind !== "mask" && channel) {
@@ -77,12 +84,12 @@ function _exportConfig(kind, channel) {
     if (forcedDepth === "8" || forcedDepth === "16") {
       conf.bitDepth = parseInt(forcedDepth, 10)
     } else {
-      try {
-        var fmt = alg.mapexport.channelFormat(channel.path, channel.name)
-        conf.bitDepth = Math.min(fmt.bitDepth || 8, 16)
-      } catch (e) {
-        conf.bitDepth = 8
+      var fmt = alg.mapexport.channelFormat(channel.path, channel.name)
+      var depth = Number(fmt.bitDepth)
+      if (depth !== 8 && depth !== 16) {
+        throw new Error("Cannot preserve source bit depth " + fmt.bitDepth + "; explicitly select 8-bit or 16-bit content capture")
       }
+      conf.bitDepth = depth
     }
   }
   return conf
@@ -151,10 +158,11 @@ function _captureStackChannels(req, index, outDir, assets, cache) {
       var key = "stack|" + stack.material_index + "|" + stack.stack_index + "|" + channel
       if (cache[key] === undefined) {
         var name = _safe("stack_" + stack.material_index + "_" + stack.stack_index + "_" + channel + ".png")
-        _save([stack.material, stack.stack, channel], outDir + name, _exportConfig("content", {
+        var config = _exportConfig("content", {
           path: [stack.material, stack.stack],
           name: channel
-        }))
+        })
+        _save([stack.material, stack.stack, channel], outDir + name, config)
         cache[key] = {
           path: name,
           material: stack.material,
@@ -164,6 +172,7 @@ function _captureStackChannels(req, index, outDir, assets, cache) {
           channel_index: c,
           channel: channel,
           kind: "full_stack_channel",
+          requested_bit_depth: config.bitDepth,
           mime: "image/png"
         }
       }
@@ -221,10 +230,11 @@ function _captureLayerChannels(req, uid, index, outDir, assets, cache) {
     var key = "layer|" + uid + "|" + channel
     if (cache[key] === undefined) {
       var chName = _safe("layer_" + uid + "_" + channel + ".png")
-      _save([uid, channel], outDir + chName, _exportConfig("content", {
+      var config = _exportConfig("content", {
         path: [entry.material, entry.stack],
         name: channel
-      }))
+      })
+      _save([uid, channel], outDir + chName, config)
       cache[key] = {
         path: chName,
         material: entry.material,
@@ -234,6 +244,7 @@ function _captureLayerChannels(req, uid, index, outDir, assets, cache) {
         channel_index: c,
         channel: channel,
         kind: "content",
+        requested_bit_depth: config.bitDepth,
         mime: "image/png"
       }
     }
@@ -253,7 +264,7 @@ function _captureMask(req, uid, index, outDir, assets, cache) {
     var maskName = _safe("mask_" + uid + ".png")
     // A synthetic blendingmask channel shadows the real layer mask with black.
     _save([uid, "mask"], outDir + maskName, _exportConfig("mask"))
-    cache[maskKey] = {path: maskName, kind: "mask", mime: "image/png"}
+    cache[maskKey] = {path: maskName, kind: "mask", requested_bit_depth: 8, mime: "image/png"}
   }
   assets.push(_assetFromCached(cache[maskKey], req))
 }
@@ -280,41 +291,58 @@ function prepareCapture(planPath, preparationPath) {
   var requests = plan.requests || []
   var needed = {}
   var added = []
-
-  for (var i = 0; i < requests.length; ++i) {
-    var req = requests[i]
-    if (req.kind !== "mask" && req.scope !== "effect_overlay") {
-      continue
-    }
-    var uid = req.layer_uid
-    var entry = index.byUid[String(uid)]
-    if (!entry || needed[entry.material]) {
-      continue
-    }
-    needed[entry.material] = true
-    var channels = alg.mapexport.channelIdentifiers(_stackPath(entry))
-    if (!_hasChannel(channels, "blendingmask")) {
-      alg.texturesets.addChannel(entry.material, "blendingmask", "L8")
-      added.push(entry.material)
-    }
-  }
-
   _writeJson(preparationPath, {added_materials: added})
+
+  try {
+    for (var i = 0; i < requests.length; ++i) {
+      var req = requests[i]
+      if (req.kind !== "mask") {
+        continue
+      }
+      var uid = req.layer_uid
+      var entry = index.byUid[String(uid)]
+      if (!entry || needed[entry.material]) {
+        continue
+      }
+      needed[entry.material] = true
+      var channels = alg.mapexport.channelIdentifiers(_stackPath(entry))
+      if (!_hasChannel(channels, "blendingmask")) {
+        alg.texturesets.addChannel(entry.material, "blendingmask", "L8")
+        added.push(entry.material)
+        _writeJson(preparationPath, {added_materials: added})
+      }
+    }
+  } catch (error) {
+    try {
+      // The last journal write may have failed after the channel was added.
+      _removePreparedChannels(preparationPath, null, added)
+    } catch (cleanupError) {
+      throw new Error(error.message + "; temporary channel cleanup failed: " + cleanupError.message)
+    }
+    throw error
+  }
 }
 
-function _removePreparedChannels(preparationPath, warnings) {
-  var preparation = _readJson(preparationPath)
-  var added = preparation.added_materials || []
+function _removePreparedChannels(preparationPath, warnings, added) {
+  added = added || _readJson(preparationPath).added_materials || []
+  var remaining = []
+  var failures = []
   for (var i = 0; i < added.length; ++i) {
     try {
       alg.texturesets.removeChannel(added[i], "blendingmask")
     } catch (e) {
-      if (warnings) {
-        warnings.push(
-          "failed to remove temporary blending mask from " + added[i] + ": " + e.message
-        )
-      }
+      remaining.push(added[i])
+      failures.push("failed to remove temporary blending mask from " + added[i] + ": " + e.message)
     }
+  }
+  _writeJson(preparationPath, {added_materials: remaining})
+  if (warnings) {
+    for (var j = 0; j < failures.length; ++j) {
+      warnings.push(failures[j])
+    }
+  }
+  if (failures.length) {
+    throw new Error(failures.join("; "))
   }
 }
 
@@ -358,8 +386,7 @@ function capture(planPath, manifestPath, preparationPath, optionsPath) {
           // per-tile content+mask proxies while the original graph stays in USPP.
           _captureLayerChannels(req, uid, index, outDir, assets, cache)
         } else if (req.scope === "effect_overlay") {
-          _captureStackChannels(req, index, outDir, assets, cache)
-          _captureMask(req, req.layer_uid, index, outDir, assets, cache)
+          throw new Error("Composited effects require a full-stack capture plan")
         } else if (req.scope === "full_stack_channel") {
           _captureStackChannels(req, index, outDir, assets, cache)
         } else if (uid !== null && uid !== undefined && index.byUid[String(uid)]) {

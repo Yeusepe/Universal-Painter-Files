@@ -5,8 +5,9 @@ Only GENUINELY lossy categories are reported:
   - blacklist        : types/fields dropped entirely (data removed)
   - field_retype     : a primitive whose width shrank (conditional precision loss)
   - codec           : color profiles reset by the legacy inline writer
-Faithful transforms (type/field renames, field_rekind object<->array,
-field_value_transform enum<->bitmask) preserve the data and are NOT reported.
+Renames and zero/one-item container changes preserve data. Additional objects
+discarded by array-to-object conversion are counted by the actual transform path
+and reported separately, rather than inferred from the profile alone.
 
 Messages come from lossiness_messages.json (data-driven: exact -> glob pattern ->
 humanized generic fallback), so an uncurated key still yields readable prose.
@@ -81,3 +82,17 @@ def build_lossiness_report(profile, messages=None):
         add("codec", "legacy_color_management")
 
     return sorted(out)
+
+
+def cardinality_loss_report(counts, dataset=None):
+    """Describe actual discarded objects, counted across one dataset's migration."""
+    prefix = f"{dataset}: " if dataset else ""
+    return [f"{prefix}{field} keeps its first object and discards {count} additional object(s)."
+            for field, count in sorted(counts.items()) if count]
+
+
+def projection_loss_report(counts, dataset=None):
+    """Describe source fields actually omitted by the selected target schemas."""
+    prefix = f"{dataset}: " if dataset else ""
+    return [f"{prefix}{field} is absent from the target schema; discards {count} source field instance(s)."
+            for field, count in sorted(counts.items()) if count]

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:uspp:schema:result:1.0",
+  "type": "object",
+  "required": ["schema_version", "sdk_version", "operation", "status", "result", "diagnostics"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "sdk_version": {"type": "string"},
+    "operation": {"enum": ["inspect", "validate", "export-json", "export-data", "extract-members", "extract-rasters", "plan", "build", "pack", "convert", "inspect-semantic", "plan-export", "export", "rewrite", "plan-edit", "apply-edit", "select-values", "probe-painter", "prepare-capture", "capture-painter", "discover-resources", "inspect-embedded-resources", "extract-embedded-resource", "inspect-embedded-image"]},
+    "status": {"enum": ["success", "valid", "invalid", "unsupported", "partial", "empty", "failed", "cancelled", "ready", "blocked", "backend_failed", "inspected", "selected"]},
+    "result": {"type": ["object", "null"]},
+    "diagnostics": {"type": "array", "items": {"type": "object", "required": ["code", "message", "category", "severity"]}}
+  },
+  "additionalProperties": false
+}

@@ -7,7 +7,8 @@ difference (e.g. a type rename) is resolved once and reused everywhere and on re
 Store: profiles/decisions/v{from}_to_v{to}.json
   { "<sig>": {action, value, diff_kind, description, decided_by, decided_on} }
 
-action ∈ rename | field_rename | drop | keep | baker_rename | tweak_rename
+action ∈ rename | field_rename | field_retype | field_rekind |
+         field_value_transform | drop | keep | baker_rename | tweak_rename
 value:  target name (rename), {"from","to"} (field/baker/tweak rename), or null (drop/keep)
 """
 import os
@@ -20,14 +21,12 @@ _DIR = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "pro
 def signature(diff):
     """Stable key independent of tree path / array index, so one decision covers all
     occurrences and survives unrelated edits."""
-    parts = [
-        diff.get("kind", ""),
-        diff.get("src_type") or "",
-        ",".join(sorted(diff.get("src_fieldset") or [])),
-        diff.get("field_name") or "",
-        diff.get("tgt_type") or "",
-    ]
-    return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:16]
+    proposal = {key: diff.get(key) for key in (
+        "kind", "action", "src_type", "field_name", "tgt_type", "tgt_field",
+        "from_code", "to_code", "to_kind", "op", "mapping",
+    )}
+    proposal["src_fieldset"] = sorted(diff.get("src_fieldset") or [])
+    return hashlib.sha1(json.dumps(proposal, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
 
 
 def _path(from_v, to_v):
