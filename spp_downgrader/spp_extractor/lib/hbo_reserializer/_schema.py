@@ -25,6 +25,8 @@ class SchemaMixin:
                 pf.append(nf)
         fields = fields if pf is None else pf
         schema = runtime.V10_SCHEMA.get(obj_name)
+        if schema is None and runtime.V10_SCHEMA and source and obj_name:
+            self.unknown_types[obj_name] += 1
         if schema is not None:
             order = {name: i for i, name in enumerate(schema)}
             allowed = []

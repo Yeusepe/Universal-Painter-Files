@@ -1,19 +1,66 @@
-"""Lazy, read-only access to USPP containers without Painter or HDF5 imports."""
+"""The .uspp container: bounded reads, validation, extraction and preserving writes."""
+from collections.abc import Mapping
+from dataclasses import dataclass
 import hashlib
+import json
 import os
 from pathlib import Path
+from types import MappingProxyType
 import zipfile
 import zlib
-from collections.abc import Mapping
+from ._io import LimitedWriter, freeze, load_json, plain, portable_key, staged_directory, staged_file
 from ._zip import PayloadReader, check_members, preflight
-from ._documents import loads
-from .diagnostics import Diagnostic, USPPError, fail
-from .models import ArchivePolicy, DatasetInfo, DecodePolicy, DecodedStream, MemberInfo, RasterAsset, freeze
-from .validation import ValidationReport
+from .errors import Budget, Diagnostic, Limits, USPPError, fail
+
+RASTERS = "raster/manifest.json"
+DOCUMENTS = ("manifest.json", "datasets.json", "metadata.json", "structure.json", "groups.json", RASTERS)
 
 
-_METADATA_MEMBERS = frozenset(("manifest.json", "datasets.json", "metadata.json",
-                               "structure.json", "groups.json", "raster/manifest.json"))
+@dataclass(frozen=True)
+class MemberInfo:
+    name: str
+    size: int
+    compressed_size: int
+    is_directory: bool
+
+
+@dataclass(frozen=True)
+class DatasetInfo:
+    path: str
+    data_file: str | None
+    size: int | None
+    metadata: Mapping
+
+
+@dataclass(frozen=True)
+class RasterAsset:
+    archive_path: str | None
+    request_id: str | None
+    sha256: str | None
+    size: int | None
+    metadata: Mapping
+
+
+@dataclass(frozen=True)
+class ValidationReport:
+    diagnostics: tuple[Diagnostic, ...]
+    verified_members: int = 0
+    verified_hashes: int = 0
+
+    @property
+    def status(self):
+        errors = [d for d in self.diagnostics if d.severity == "error"]
+        if any(d.category != "unsupported" for d in errors):
+            return "invalid"
+        return "unsupported" if errors else "valid"
+
+    @property
+    def valid(self):
+        return self.status == "valid"
+
+    def to_dict(self):
+        return dict(status=self.status, verified_members=self.verified_members,
+                    verified_hashes=self.verified_hashes, diagnostics=[d.to_dict() for d in self.diagnostics])
 
 
 def _object(value, member):
@@ -23,444 +70,350 @@ def _object(value, member):
 
 
 class Archive:
-    """Use Archive.open() in a with block. Independent handles may be used concurrently.
+    """Use Archive.open() in a with block. A handle and its streams are single-threaded.
 
-    An individual handle and its readers are single-threaded. Reads are bounded
-    individually; repeated access does not deplete the archive handle.
+    Payloads are never read on open. Unknown members, dataset fields and versions
+    stay readable and are copied unchanged by write().
     """
-    def __init__(self):
-        raise TypeError("Use Archive.open(path, policy=...)")
-
     @classmethod
-    def open(cls, path, *, policy=None):
-        self = object.__new__(cls)
-        self.policy = policy if policy is not None else ArchivePolicy()
-        if not isinstance(self.policy, ArchivePolicy):
-            raise TypeError("policy must be an ArchivePolicy")
-        self.path = Path(path).resolve()
-        self._closed = False
-        self._streams = set()
-        self._cache = {}
-        self._resource_inspection = None
-        self._source_binding = None
-        self._diagnostics = []
-        self._source = None
-        self._zip = None
-        self._datasets = ()
-        self._rasters = ()
-        self._raster_supported = True
-        self._raster_error = None
+    def open(cls, path, *, limits=None, cancel=None):
+        self = cls()
+        self.path, self.limits, self.cancel = Path(path).resolve(), limits or Limits(), cancel
+        self._closed, self._streams, self._documents = False, set(), {}
+        self._diagnostics, self._datasets, self._rasters = [], {}, ()
+        self._raster_error = self._source = self._zip = None
         try:
             self._source = self.path.open("rb")
-            self._opened_stat = os.fstat(self._source.fileno())
-            preflight(self._source, self.policy)
-            self._zip = zipfile.ZipFile(self._source, "r")
-            self._members = check_members(self._zip, self.policy)
-            self._manifest = freeze(_object(self._json("manifest.json"), "manifest.json"))
-            version = self._manifest.get("format_version")
-            self.container_supported = (type(version) is int and version == 2) or (
-                "format_version" not in self._manifest and self._manifest.get("version") == "1.0")
-            if not self.container_supported:
-                self._diagnostics.append(Diagnostic("CONTAINER_UNSUPPORTED", "Container version is not supported; raw members remain readable",
-                                                    category="unsupported", member="manifest.json"))
-            else:
-                self._load_datasets()
-                try:
-                    self._load_rasters()
-                except USPPError as exc:
-                    if exc.diagnostic.category == "cancelled":
-                        raise
-                    self._raster_supported = False
-                    self._raster_error = exc.with_traceback(None)
-                    self._diagnostics.append(exc.diagnostic)
+            self._stat = os.fstat(self._source.fileno())
+            preflight(self._source, self.limits)
+            self._zip = zipfile.ZipFile(self._source)
+            self._members = check_members(self._zip, self.limits)
+            self._load()
             return self
-        except (zipfile.BadZipFile, EOFError, UnicodeError, zlib.error) as exc:
+        except (zipfile.BadZipFile, EOFError, UnicodeError, zlib.error) as error:
             self.close()
-            raise USPPError("INVALID_ZIP", "Archive ZIP structure is invalid") from exc
+            raise USPPError("INVALID_ZIP", "Archive ZIP structure is invalid") from error
         except BaseException:
             self.close()
             raise
 
-    def _ensure_open(self):
+    def _load(self):
+        manifest = _object(self.read_json("manifest.json"), "manifest.json")
+        version = manifest.get("format_version")
+        self.supported = (type(version) is int and version == 2
+                          or "format_version" not in manifest and manifest.get("version") == "1.0")
+        if not self.supported:
+            self._note("CONTAINER_UNSUPPORTED", "Container version is not supported; raw members remain readable",
+                       category="unsupported", member="manifest.json")
+            return
+        for path, info in _object(self.read_json("datasets.json"), "datasets.json").items():
+            self._datasets[path] = self._dataset(path, _object(info, "datasets.json"))
+        if RASTERS in self._members:
+            try:
+                self._rasters = tuple(self._read_rasters())
+            except USPPError as error:
+                self._raster_error = error.with_traceback(None)
+                self._diagnostics.append(error.diagnostic)
+
+    def _note(self, code, message, **details):
+        self._diagnostics.append(Diagnostic(code, message, **details))
+
+    def _reference(self, value, member, dataset=None):
+        if not isinstance(value, str) or not value:
+            self._note("MISSING_PAYLOAD_REFERENCE", "Payload reference is absent or invalid", member=member, dataset=dataset)
+            return None, None
+        info = self._members.get(value)
+        if info is None or info.is_dir():
+            self._note("MISSING_PAYLOAD", "Referenced payload is missing", member=value, dataset=dataset)
+            return value, None
+        return value, info.file_size
+
+    def _dataset(self, path, info):
+        if info.get("path", path) != path:
+            self._note("DATASET_PATH_MISMATCH", "Dataset key and declared path disagree", member="datasets.json", dataset=path)
+        member, size = self._reference(info.get("data_file"), "datasets.json", path)
+        declared = info.get("size")
+        if declared is not None and (type(declared) is not int or declared < 0):
+            fail("DATASET_SIZE", "Dataset size must be a nonnegative integer", member="datasets.json", dataset=path)
+        if None not in (size, declared) and declared != size:
+            self._note("DATASET_SIZE_MISMATCH", "Dataset and ZIP payload sizes disagree", member=member, dataset=path)
+        return DatasetInfo(path, member, size, info)
+
+    def _read_rasters(self):
+        manifest = _object(self.read_json(RASTERS), RASTERS)
+        if type(manifest.get("version")) is not int or manifest["version"] != 1:
+            fail("RASTER_VERSION_UNSUPPORTED", "Raster manifest version is unsupported", category="unsupported", member=RASTERS)
+        for key in ("requests", "assets", "skipped_requests"):
+            if not isinstance(manifest.get(key, ()), tuple) or any(not isinstance(v, Mapping) for v in manifest.get(key, ())):
+                fail("JSON_SHAPE", f"Raster {key} must be an array of objects", member=RASTERS)
+        ids = [request.get("id") for request in manifest.get("requests", ())]
+        if any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != len(ids):
+            fail("RASTER_REQUEST_ID", "Raster request IDs must be nonempty and unique", member=RASTERS)
+        for item in manifest.get("assets", ()):
+            sha, size, request = item.get("sha256"), item.get("size"), item.get("request_id")
+            if sha is not None and (not isinstance(sha, str) or len(sha) != 64 or set(sha.lower()) - set("0123456789abcdef")):
+                fail("RASTER_HASH", "Raster SHA-256 must contain 64 hexadecimal digits", member=RASTERS)
+            if size is not None and (type(size) is not int or size < 0):
+                fail("RASTER_SIZE", "Raster size must be a nonnegative integer", member=RASTERS)
+            member, _ = self._reference(item.get("archive_path"), RASTERS)
+            if request not in ids:
+                self._note("RASTER_ASSOCIATION_UNKNOWN", "Raster has no matching request", severity="warning", member=member)
+            yield RasterAsset(member, request, sha.lower() if sha else None, size, item)
+
+    def _check_open(self):
         if self._closed:
             fail("ARCHIVE_CLOSED", "Archive has been closed", category="lifecycle")
 
-    def _ensure_unedited(self):
-        """Legacy native-only evaluators must not silently ignore SDK authoring."""
-        self._ensure_open()
-        if self.manifest.get("authored_document") is not None:
-            fail("AUTHORED_EDITS_UNSUPPORTED", "This operation reads original native values and cannot apply authored SDK edits; use the Project model", category="unsupported")
-
-    def _ensure_supported(self):
-        self._ensure_open()
-        if not self.container_supported:
+    def _check_supported(self):
+        self._check_open()
+        if not self.supported:
             fail("CONTAINER_UNSUPPORTED", "Only raw member access is supported for this version", category="unsupported")
 
     @property
     def manifest(self):
-        self._ensure_open()
-        return self._manifest
+        return self.read_json("manifest.json")
 
     @property
-    def capabilities(self):
-        self._ensure_open()
-        base = ("member_inventory", "raw_member_reads", "raw_extraction")
-        if not self.container_supported:
-            return base
-        return base + ("dataset_reads", "inspection_json", "hbo_inspection") + (("raster_extraction",) if self._raster_supported else ())
+    def members(self):
+        self._check_open()
+        return tuple(MemberInfo(i.filename, i.file_size, i.compress_size, i.is_dir()) for i in self._members.values())
 
-    def _json(self, member, *, optional=False):
-        if member in self._cache:
-            return self._cache[member]
-        if member not in self._members:
-            if optional:
-                return None
-            fail("MISSING_MEMBER", "Required JSON member is missing", member=member)
-        info = self._members[member]
-        if info.file_size > self.policy.max_json_bytes:
-            fail("JSON_SIZE", "JSON document exceeds policy", category="policy", member=member)
-        try:
-            with self.open_member(member) as stream:
-                chunks = []
-                total = 0
-                while chunk := stream.read(min(65536, self.policy.max_read_bytes)):
-                    total += len(chunk)
-                    if total > self.policy.max_json_bytes:
-                        fail("JSON_SIZE", "JSON document exceeds policy", category="policy", member=member)
-                    chunks.append(chunk)
-            value = loads(b"".join(chunks), max_depth=self.policy.max_json_depth, member=member)
-        except (UnicodeError, ValueError, RecursionError) as exc:
-            raise USPPError("INVALID_JSON", "Malformed UTF-8 JSON document", member=member) from exc
-        value = freeze(value)
-        if member in _METADATA_MEMBERS:
-            self._cache[member] = value
-        return value
+    @property
+    def datasets(self):
+        """Mapping of logical dataset path to DatasetInfo, in archive order."""
+        self._check_supported()
+        return MappingProxyType(self._datasets)
 
-    def _reference(self, value, member, *, dataset=None):
-        if not isinstance(value, str) or not value:
-            self._diagnostics.append(Diagnostic("MISSING_PAYLOAD_REFERENCE", "Payload reference is absent or invalid", member=member, dataset=dataset))
-            return None
-        info = self._members.get(value)
-        if info is None or info.is_dir():
-            self._diagnostics.append(Diagnostic("MISSING_PAYLOAD", "Referenced payload is missing", member=value, dataset=dataset))
-        return value
-
-    def _load_datasets(self):
-        raw = _object(self._json("datasets.json"), "datasets.json")
-        datasets = []
-        for path, value in raw.items():
-            value = _object(value, "datasets.json")
-            if "path" in value and value["path"] != path:
-                self._diagnostics.append(Diagnostic("DATASET_PATH_MISMATCH", "Dataset key and declared path disagree", member="datasets.json", dataset=path))
-            ref = self._reference(value.get("data_file"), "datasets.json", dataset=path)
-            info = self._members.get(ref)
-            declared_size = value.get("size")
-            if declared_size is not None and (type(declared_size) is not int or declared_size < 0):
-                fail("DATASET_SIZE", "Dataset size must be a nonnegative integer", member="datasets.json", dataset=path)
-            if info and declared_size is not None and declared_size != info.file_size:
-                self._diagnostics.append(Diagnostic("DATASET_SIZE_MISMATCH", "Dataset and ZIP payload sizes disagree", member=ref, dataset=path))
-            datasets.append(DatasetInfo(path, ref, info.file_size if info and not info.is_dir() else None, freeze(value)))
-        self._datasets = tuple(datasets)
-        self._dataset_map = {ds.path: ds for ds in datasets}
-
-    def _load_rasters(self):
-        raw = self._json("raster/manifest.json", optional=True)
-        if raw is None:
-            return
-        raw = _object(raw, "raster/manifest.json")
-        if raw.get("version") != 1 or type(raw.get("version")) is not int:
-            self._raster_supported = False
-            self._diagnostics.append(Diagnostic("RASTER_VERSION_UNSUPPORTED", "Raster manifest version is unsupported", category="unsupported", member="raster/manifest.json"))
-            return
-        for key in ("requests", "assets", "skipped_requests", "warnings"):
-            if key in raw and not isinstance(raw[key], (list, tuple)):
-                fail("JSON_SHAPE", f"Raster {key} must be an array", member="raster/manifest.json")
-        ids = set()
-        for request in raw.get("requests", []):
-            _object(request, "raster/manifest.json")
-            rid = request.get("id")
-            if not isinstance(rid, str) or not rid or rid in ids:
-                fail("RASTER_REQUEST_ID", "Raster request IDs must be nonempty and unique", member="raster/manifest.json")
-            ids.add(rid)
-        assets = []
-        for item in raw.get("assets", []):
-            _object(item, "raster/manifest.json")
-            ref = self._reference(item.get("archive_path"), "raster/manifest.json")
-            sha, size, rid = item.get("sha256"), item.get("size"), item.get("request_id")
-            if sha is not None and (not isinstance(sha, str) or len(sha) != 64 or any(c not in "0123456789abcdefABCDEF" for c in sha)):
-                fail("RASTER_HASH", "Raster SHA-256 must contain 64 hexadecimal digits", member="raster/manifest.json")
-            if size is not None and (type(size) is not int or size < 0):
-                fail("RASTER_SIZE", "Raster size must be a nonnegative integer", member="raster/manifest.json")
-            if rid is not None and not isinstance(rid, str):
-                fail("RASTER_REQUEST_ID", "Raster asset request ID must be a string", member="raster/manifest.json")
-            if rid not in ids:
-                self._diagnostics.append(Diagnostic("RASTER_ASSOCIATION_UNKNOWN", "Asset has no matching request metadata", severity="warning", category="missing_optional", member=ref))
-            assets.append(RasterAsset(ref, rid, sha.lower() if sha else None, size, freeze(item)))
-        self._rasters = tuple(assets)
-
-    def iter_members(self):
-        self._ensure_open()
-        return iter(tuple(MemberInfo(i.filename, i.file_size, i.compress_size, i.is_dir())
-                          for i in self._members.values()))
-
-    def iter_datasets(self):
-        self._ensure_supported()
-        return iter(self._datasets)
-
-    def iter_rasters(self):
-        self._ensure_supported()
+    @property
+    def rasters(self):
+        self._check_supported()
         if self._raster_error is not None:
             raise self._raster_error.with_traceback(None)
-        if not self._raster_supported:
-            fail("RASTER_VERSION_UNSUPPORTED", "Raster manifest version is unsupported", category="unsupported", member="raster/manifest.json")
-        return iter(self._rasters)
+        return self._rasters
 
     def open_member(self, name):
-        self._ensure_open()
+        self._check_open()
         info = self._members.get(name)
         if info is None or info.is_dir():
             fail("MEMBER_NOT_FOUND", "Readable member does not exist", member=name)
         try:
-            stream = PayloadReader(self, info, self._zip.open(info, "r"))
-        except (zipfile.BadZipFile, NotImplementedError, RuntimeError) as exc:
-            raise USPPError("PAYLOAD_CORRUPT", "Cannot open ZIP payload", member=name) from exc
+            stream = PayloadReader(self, info, self._zip.open(info))
+        except (zipfile.BadZipFile, NotImplementedError, RuntimeError) as error:
+            raise USPPError("PAYLOAD_CORRUPT", "Cannot open ZIP payload", member=name) from error
         self._streams.add(stream)
         return stream
 
     def open_dataset(self, path):
-        self._ensure_supported()
-        ds = self._dataset_map.get(path)
-        if ds is None:
+        self._check_supported()
+        if path not in self._datasets:
             fail("DATASET_NOT_FOUND", "Dataset does not exist", dataset=path)
-        if ds.data_file is None:
-            fail("MISSING_PAYLOAD_REFERENCE", "Dataset has no payload reference", dataset=path)
-        return self.open_member(ds.data_file)
+        return self.open_member(self._datasets[path].data_file)
+
+    def chunks(self, name, budget=None):
+        budget = budget or Budget(self.limits, self.cancel)
+        with self.open_member(name) as stream:
+            while chunk := stream.read(min(1024**2, self.limits.max_read_bytes)):
+                budget.check()
+                yield chunk
+
+    def read_member(self, name, limit=None):
+        """Read a whole member, refusing one larger than limit (max_decode_bytes)."""
+        self._check_open()
+        info = self._members.get(name)
+        if info is not None and info.file_size > (limit or self.limits.max_decode_bytes):
+            fail("READ_LIMIT", "Member exceeds the read limit; read it in chunks instead", category="policy", member=name)
+        return b"".join(self.chunks(name))
 
     def read_dataset(self, path):
-        with self.open_dataset(path) as stream:
-            return stream.read()
+        with self.open_dataset(path):
+            return self.read_member(self._datasets[path].data_file)
 
-    def _decode_dataset(self, dataset, budget, visitor=None):
-        from .codecs.hbo import MAGIC, decode_hbo
-        encoding, data_version = None, None
+    def read_json(self, name):
+        """Read a JSON member as an immutable view; the archive's own documents are kept."""
+        self._check_open()
+        if name in self._documents:
+            return self._documents[name]
+        if name not in self._members:
+            fail("MISSING_MEMBER", "Required JSON member is missing", member=name)
         try:
-            budget.check()
-            with self.open_dataset(dataset.path) as stream:
-                prefix = b""
-                while len(prefix) < 12:
-                    budget.check()
-                    chunk = stream.read(min(12 - len(prefix), self.policy.max_read_bytes))
-                    if not chunk:
-                        break
-                    prefix += chunk
-                budget.claim_bytes(len(prefix))
-                if len(prefix) < 4 or int.from_bytes(prefix[:4], "little") != MAGIC:
-                    if dataset.metadata.get("is_hbo") is True:
-                        fail("HBO_BAD_MAGIC", "Dataset is marked HBO but has no HBO magic", offset=0)
-                    return DecodedStream(dataset.path, dataset.data_file, None, None, "not_hbo", None,
-                                         (), None, dataset.size)
-                if len(prefix) >= 12:
-                    encoding = {0: "inline", 1: "registry"}.get(int.from_bytes(prefix[4:8], "little"))
-                    data_version = int.from_bytes(prefix[8:12], "little")
-                budget.claim_bytes(dataset.size - len(prefix))
-                chunks = [prefix]
-                while chunk := stream.read(min(1024**2, self.policy.max_read_bytes)):
-                    budget.check()
-                    chunks.append(chunk)
-                raw = b"".join(chunks)
-            return decode_hbo(raw, dataset=dataset.path, member=dataset.data_file,
-                              policy=budget.policy, _budget=budget, _claimed=True, _visitor=visitor)
-        except USPPError as exc:
-            d = exc.diagnostic
-            if d.category == "cancelled":
-                raise
-            diagnostic = Diagnostic(d.code, d.message, category=d.category, member=dataset.data_file,
-                                    dataset=dataset.path, offset=d.offset)
-            status = {"unsupported": "unsupported", "policy": "limited"}.get(d.category, "invalid")
-            return DecodedStream(dataset.path, dataset.data_file, encoding, data_version, status, None,
-                                 (diagnostic,), None, dataset.size)
+            value = freeze(load_json(self.read_member(name, self.limits.max_json_bytes), max_depth=self.limits.max_depth))
+        except USPPError as error:
+            d = error.diagnostic
+            raise USPPError(d.code, d.message, category=d.category, member=name) from error
+        if name in DOCUMENTS:
+            self._documents[name] = value
+        return value
 
-    def decode_dataset(self, path, *, policy=None, cancel=None):
-        """Inspect one dataset. The raw member remains available for every result."""
-        from .codecs.hbo import DecodeBudget
-        self._ensure_supported()
-        dataset = self._dataset_map.get(path)
-        if dataset is None:
-            fail("DATASET_NOT_FOUND", "Dataset does not exist", dataset=path)
-        policy = policy if policy is not None else DecodePolicy()
-        if not isinstance(policy, DecodePolicy):
-            raise TypeError("policy must be a DecodePolicy")
-        return self._decode_dataset(dataset, DecodeBudget(policy, cancel))
-
-    def visit_dataset(self, path, visitor, *, policy=None, cancel=None):
-        """Visit every HBO value; the visitor's result replaces children in parents."""
-        from .codecs.hbo import DecodeBudget
-        self._ensure_supported()
-        dataset = self._dataset_map.get(path)
-        if dataset is None:
-            fail("DATASET_NOT_FOUND", "Dataset does not exist", dataset=path)
-        policy = policy if policy is not None else DecodePolicy()
-        if not isinstance(policy, DecodePolicy):
-            raise TypeError("policy must be a DecodePolicy")
-        return self._decode_dataset(dataset, DecodeBudget(policy, cancel), visitor)
-
-    def select_value(self, dataset, path=(), *, policy=None, cancel=None):
-        """Select one native field/item value; raw bytes remain authoritative."""
-        from .codecs.hbo import DecodeBudget
-        from .selection import select_value
-        policy = policy if policy is not None else DecodePolicy()
-        if not isinstance(policy, DecodePolicy):
-            raise TypeError("policy must be a DecodePolicy")
-        budget = DecodeBudget(policy, cancel)
-        budget.check()
-        return select_value(self.decode_dataset(dataset, policy=policy, cancel=cancel), path, _check=budget.check)
-
-    def iter_decoded(self, *, dataset_paths=None, policy=None, cancel=None):
-        """Yield results including not_hbo, with one shared scan resource budget.
-
-        If a shared limit is exhausted, the scan stops after a limited result.
-        Callers must compare attempted datasets with their requested inventory.
-        """
-        from .codecs.hbo import DecodeBudget
-        self._ensure_supported()
-        policy = policy if policy is not None else DecodePolicy()
-        if not isinstance(policy, DecodePolicy):
-            raise TypeError("policy must be a DecodePolicy")
-        paths = tuple(dataset_paths) if dataset_paths is not None else tuple(self._dataset_map)
-        if len(paths) != len(set(paths)):
-            fail("DUPLICATE_SELECTION", "Dataset selection contains duplicates")
-        for path in paths:
-            if path not in self._dataset_map:
-                fail("DATASET_NOT_FOUND", "Selected dataset does not exist", dataset=path)
-        budget = DecodeBudget(policy, cancel)
-        for path in paths:
-            result = self._decode_dataset(self._dataset_map[path], budget)
-            yield result
-            if result.status == "limited" and (
-                    budget.nodes >= policy.max_nodes or budget.bytes >= policy.max_bytes
-                    or any(d.code == "HBO_TIME_LIMIT" for d in result.diagnostics)):
-                break
-
-    def read_json(self, member):
-        """Read a bounded UTF-8 JSON member as an immutable view."""
-        self._ensure_open()
-        return self._json(member)
-
-    def _fingerprint(self, check):
-        """Hash an immutable archive once; refuse changed/replaced files on reuse."""
-        check()
-        opened = self._opened_stat
-        try:
-            observed = (os.fstat(self._source.fileno()), self.path.stat())
-        except OSError:
-            fail("SOURCE_CHANGED", "Archive path is no longer available", category="unsupported")
-        for current in observed:
-            if (not os.path.samestat(opened, current)
-                    or (opened.st_size, opened.st_mtime_ns)
-                    != (current.st_size, current.st_mtime_ns)):
-                fail("SOURCE_CHANGED", "Archive changed after this handle was opened; open a fresh handle", category="unsupported")
-        # Windows stat and fstat can expose different ctime meanings; compare like APIs.
-        if opened.st_ctime_ns != observed[0].st_ctime_ns:
-            fail("SOURCE_CHANGED", "Archive changed after this handle was opened; open a fresh handle", category="unsupported")
-        if self._source_binding is not None:
-            return dict(self._source_binding)
+    def digest(self, name, budget=None):
+        """SHA-256 and size of a member's actual uncompressed bytes."""
         digest, size = hashlib.sha256(), 0
-        with self.path.open("rb") as source:
-            current = os.fstat(source.fileno())
-            if not os.path.samestat(opened, current):
-                fail("SOURCE_CHANGED", "Archive path no longer identifies the opened source", category="unsupported")
-            if current.st_size > self.policy.max_archive_bytes:
-                fail("ARCHIVE_SIZE", "Source archive exceeds policy", category="policy")
-            while chunk := source.read(1024**2):
-                check()
-                size += len(chunk)
-                if size > self.policy.max_archive_bytes:
-                    fail("ARCHIVE_SIZE", "Source archive exceeds policy", category="policy")
-                digest.update(chunk)
-            after = os.fstat(source.fileno())
-        if ((opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns)
-                != (after.st_size, after.st_mtime_ns, after.st_ctime_ns) or size != opened.st_size):
-            fail("SOURCE_CHANGED", "Archive changed while its content was being hashed", category="unsupported")
-        self._source_binding = dict(sha256=digest.hexdigest(), size=size)
-        return dict(self._source_binding)
+        for chunk in self.chunks(name, budget):
+            digest.update(chunk)
+            size += len(chunk)
+        return digest.hexdigest(), size
 
-    def _digest(self, name, *, _check=None):
-        digest = hashlib.sha256()
-        size = 0
-        with self.open_member(name) as stream:
-            while chunk := stream.read(min(1024**2, self.policy.max_read_bytes)):
-                if _check:
-                    _check()
+    def validate(self, *, verify_payloads=False, verify_hashes=False):
+        self._check_open()
+        budget, found = Budget(self.limits, self.cancel), list(self._diagnostics)
+
+        def attempt(action):
+            try:
+                return action()
+            except USPPError as error:
+                if error.diagnostic.category in ("cancelled", "policy"):
+                    raise
+                found.append(error.diagnostic)
+
+        for name in ("metadata.json", "structure.json", "groups.json"):
+            if self.supported and name in self._members:
+                attempt(lambda: _object(self.read_json(name), name))
+        names = [m.name for m in self.members if verify_payloads and not m.is_directory]
+        if verify_hashes:
+            names += [r.archive_path for r in self._rasters if r.archive_path in self._members]
+        digests = {name: attempt(lambda: self.digest(name, budget)) for name in dict.fromkeys(names)}
+        verified = 0
+        for raster in self._rasters if verify_hashes else ():
+            actual = digests.get(raster.archive_path)
+            if actual is None:
+                continue
+            if raster.sha256 is None:
+                found.append(Diagnostic("HASH_UNAVAILABLE", "Raster has no declared hash", severity="warning", member=raster.archive_path))
+            elif (raster.sha256, actual[1] if raster.size is None else raster.size) != actual:
+                found.append(Diagnostic("HASH_MISMATCH", "Raster differs from its declared hash or size", member=raster.archive_path))
+            else:
+                verified += 1
+        return ValidationReport(tuple(found), sum(d is not None for d in digests.values()), verified)
+
+    def extract(self, output, members=None):
+        """Copy raw members to a new directory and return its path."""
+        names = tuple(dict.fromkeys(self._members if members is None else members))
+        targets = {}
+        for name in names:
+            if name not in self._members:
+                fail("MEMBER_NOT_FOUND", "Selected member does not exist", member=name)
+            if targets.setdefault(portable_key(name), name) != name:
+                fail("PATH_COLLISION", "Members would share one extraction path", category="output", member=name)
+        for key, name in targets.items():
+            parts = key.split("/")
+            for i in range(1, len(parts)):
+                if not targets.get("/".join(parts[:i]), "/").endswith("/"):
+                    fail("PATH_COLLISION", "An extraction path's parent is a file", category="output", member=name)
+        with staged_directory(output) as stage:
+            for name in names:
+                if self._members[name].is_dir():
+                    (stage / name).mkdir(parents=True, exist_ok=True)
+                else:
+                    self._copy(name, stage / name)
+        return Path(output).absolute()
+
+    def _copy(self, name, target):
+        digest, size = hashlib.sha256(), 0
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("xb") as stream:
+            for chunk in self.chunks(name):
+                stream.write(chunk)
                 digest.update(chunk)
                 size += len(chunk)
         return digest.hexdigest(), size
 
-    def validate(self, *, verify_payloads=False, verify_hashes=False, _check=None):
-        self._ensure_open()
-        if _check:
-            _check()
-        if self._raster_error is not None and self._raster_error.diagnostic.category == "policy":
-            raise self._raster_error.with_traceback(None)
-        diagnostics = list(self._diagnostics)
-        if self.container_supported:
-            for name in ("metadata.json", "groups.json", "structure.json"):
-                if _check:
-                    _check()
-                if name in self._members:
-                    try:
-                        _object(self._json(name), name)
-                    except USPPError as exc:
-                        if exc.diagnostic.category in ("cancelled", "policy"):
-                            raise
-                        diagnostics.append(exc.diagnostic)
-        verified_members, verified_hashes = 0, 0
-        digests = {}
-        names = [i.name for i in self.iter_members() if not i.is_directory] if verify_payloads else []
-        if verify_hashes:
-            names += [a.archive_path for a in self._rasters if a.archive_path in self._members]
-        for name in dict.fromkeys(names):
-            try:
-                digests[name] = self._digest(name, _check=_check)
-                verified_members += 1
-            except USPPError as exc:
-                if exc.diagnostic.category in ("cancelled", "policy"):
-                    raise
-                diagnostics.append(exc.diagnostic)
-        if verify_hashes:
-            for asset in self._rasters:
-                if _check:
-                    _check()
-                if asset.archive_path not in digests:
+    def extract_rasters(self, output, request_ids=None):
+        """Copy captured rasters and an index.json that names every missing request."""
+        rasters = self.rasters
+        manifest = plain(self.read_json(RASTERS)) if RASTERS in self._members else {}
+        requests = {r["id"]: r for r in manifest.get("requests", [])}
+        wanted = set(request_ids) if request_ids is not None else None
+        if wanted is not None and wanted - set(requests) - {r.request_id for r in rasters}:
+            fail("REQUEST_NOT_FOUND", "Selected raster request does not exist")
+        assets, copied = [], {}
+        with staged_directory(output) as stage:
+            for raster in rasters:
+                name = raster.archive_path
+                if wanted is not None and raster.request_id not in wanted or name not in self._members:
                     continue
-                sha, size = digests[asset.archive_path]
-                if asset.size is not None and asset.size != size:
-                    diagnostics.append(Diagnostic("RASTER_SIZE_MISMATCH", "Raster differs from its declared size", member=asset.archive_path))
-                if asset.sha256 is None:
-                    diagnostics.append(Diagnostic("HASH_UNAVAILABLE", "Raster has no declared hash; integrity remains unverified", severity="warning", category="missing_optional", member=asset.archive_path))
-                elif asset.sha256 != sha:
-                    diagnostics.append(Diagnostic("HASH_MISMATCH", "Raster SHA-256 does not match", member=asset.archive_path))
-                else:
-                    verified_hashes += 1
-        checked = ("inventory", "references")
-        if verify_payloads:
-            checked += ("payload_crc",)
-        if verify_hashes:
-            checked += ("raster_hashes",)
-        return ValidationReport(tuple(diagnostics), checked, verified_members, verified_hashes)
+                if name not in copied:
+                    suffix = Path(name).suffix.lower()
+                    suffix = suffix if suffix[1:].isalnum() and len(suffix) <= 12 else ".bin"
+                    path = f"assets/{hashlib.sha256(name.encode()).hexdigest()}{suffix}"
+                    copied[name] = path, *self._copy(name, stage / path)
+                path, sha, size = copied[name]
+                if raster.sha256 not in (None, sha) or raster.size not in (None, size):
+                    fail("HASH_MISMATCH", "Captured raster differs from its declared hash or size", member=name)
+                assets.append(plain(raster.metadata) | dict(output_path=path, actual_sha256=sha, actual_size=size))
+            done = {a.get("request_id") for a in assets} | {
+                r.get("request_id") for r in manifest.get("skipped_requests", []) if r.get("reason") == "unused_texture_set"}
+            missing = [r for i, r in requests.items() if i not in done and (wanted is None or i in wanted)]
+            index = dict(assets=assets, missing_requests=missing)
+            (stage / "index.json").write_text(json.dumps(index, indent=2), "utf-8")
+        return index
+
+    def write(self, output, *, replace=None, compression="preserve"):
+        """Write every member to a new archive, replacing or adding the given bytes.
+
+        The result is reopened and compared byte for byte before it is published.
+        """
+        methods = dict(preserve=None, stored=zipfile.ZIP_STORED, deflated=zipfile.ZIP_DEFLATED)
+        if compression not in methods:
+            raise ValueError("compression must be preserve, stored or deflated")
+        self._check_open()
+        replace, budget, expected = dict(replace or {}), Budget(self.limits, self.cancel), {}
+        if any(not isinstance(k, str) or not k or k.endswith("/") or not isinstance(v, bytes) for k, v in replace.items()):
+            raise TypeError("replace must map member names to bytes")
+        if self.validate().status == "invalid":
+            fail("SOURCE_INVALID", "Cannot write a new archive from invalid source metadata")
+        with staged_file(output) as (stage, stream):
+            with zipfile.ZipFile(LimitedWriter(stream, budget), "w", compresslevel=1) as target:
+                target.comment = self._zip.comment
+                for name in dict.fromkeys([*self._members, *replace]):
+                    original = self._members.get(name)
+                    info = zipfile.ZipInfo(name, original.date_time if original else (1980, 1, 1, 0, 0, 0))
+                    info.filename = name  # ZipInfo rewrites backslashes on Windows.
+                    info.compress_type = methods[compression]
+                    if original is not None:
+                        info.external_attr, info.create_system = original.external_attr, original.create_system
+                        info.comment = original.comment
+                    if info.compress_type is None:
+                        info.compress_type = original.compress_type if original else zipfile.ZIP_DEFLATED
+                    if original is not None and original.is_dir():
+                        target.writestr(info, b"")
+                        continue
+                    info.file_size = len(replace[name]) if name in replace else original.file_size
+                    digest, size = hashlib.sha256(), 0
+                    with target.open(info, "w", force_zip64=info.file_size >= 2**31) as member:
+                        for chunk in (replace[name],) if name in replace else self.chunks(name, budget):
+                            member.write(chunk)
+                            digest.update(chunk)
+                            size += len(chunk)
+                    expected[name] = digest.hexdigest(), size
+            stream.flush()
+            with Archive.open(stage, limits=self.limits, cancel=self.cancel) as written:
+                actual = {m.name: written.digest(m.name, budget) for m in written.members if not m.is_directory}
+                if actual != expected or written.validate().status == "invalid":
+                    fail("WRITE_VERIFY", "Written archive differs from the intended contents", category="output")
+            self._check_unchanged()
+        return Path(output).absolute()
+
+    def _check_unchanged(self):
+        """Refuse to publish output made from a file that was replaced or modified meanwhile."""
+        def identity(stat):
+            return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+        try:
+            same = identity(self._stat) == identity(self.path.stat()) == identity(os.fstat(self._source.fileno()))
+        except OSError:
+            same = False
+        if not same:
+            fail("SOURCE_CHANGED", "Archive changed after it was opened; open it again", category="unsupported")
 
     def close(self):
         if not self._closed:
-            self._resource_inspection = None
             for stream in tuple(self._streams):
                 stream.close()
-            if self._zip is not None:
-                self._zip.close()
-            if self._source is not None:
-                self._source.close()
+            for resource in (self._zip, self._source):
+                if resource is not None:
+                    resource.close()
             self._closed = True
 
     def __enter__(self):
-        self._ensure_open()
+        self._check_open()
         return self
 
     def __exit__(self, *_):

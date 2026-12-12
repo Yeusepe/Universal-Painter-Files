@@ -4,13 +4,13 @@ import stat
 import struct
 import zipfile
 import zlib
-from .diagnostics import fail, USPPError
+from .errors import USPPError, fail
 
 
-def preflight(source, policy):
+def preflight(source, limits):
     source.seek(0, 2)
     size = source.tell()
-    if size > policy.max_archive_bytes:
+    if size > limits.max_archive_bytes:
         fail("ARCHIVE_LIMIT", "Archive exceeds the compressed input limit", category="policy")
     source.seek(max(0, size - 65557))
     tail = source.read(65557)
@@ -44,8 +44,8 @@ def preflight(source, policy):
                 or local_count != count or offset + 12 + length != end_offset - 20):
             fail("INVALID_ZIP64", "Invalid ZIP64 end record")
         end_offset = offset
-    if count > policy.max_entries or cd_size > policy.max_directory_bytes:
-        fail("DIRECTORY_LIMIT", "ZIP directory exceeds policy", category="policy")
+    if count > limits.max_entries or cd_size > limits.max_directory_bytes:
+        fail("DIRECTORY_LIMIT", "ZIP directory exceeds the limit", category="policy")
     if cd_offset + cd_size != end_offset:
         fail("INVALID_ZIP", "Unsupported or inconsistent ZIP directory layout")
     # Verify actual entries before ZipFile builds a Python object for every one.
@@ -58,7 +58,7 @@ def preflight(source, policy):
         variable = sum(struct.unpack_from("<3H", header, 28))
         remaining -= 46 + variable
         actual += 1
-        if actual > policy.max_entries:
+        if actual > limits.max_entries:
             fail("ENTRY_LIMIT", "Too many ZIP directory records", category="policy")
         if remaining < 0:
             fail("INVALID_ZIP", "Truncated ZIP directory record")
@@ -68,9 +68,9 @@ def preflight(source, policy):
     source.seek(0)
 
 
-def check_members(zf, policy):
+def check_members(zf, limits):
     members = zf.infolist()
-    if len(members) > policy.max_entries:
+    if len(members) > limits.max_entries:
         fail("ENTRY_LIMIT", "Too many archive members", category="policy")
     seen = set()
     total = 0
@@ -96,8 +96,8 @@ def check_members(zf, policy):
             fail("COMPRESSION_UNSUPPORTED", "Only stored and deflated ZIP members are supported",
                  category="unsupported", member=name)
         total += info.file_size
-        if info.file_size > policy.max_member_bytes or total > policy.max_total_bytes:
-            fail("SIZE_LIMIT", "Declared decompressed size exceeds policy", category="policy", member=name)
+        if info.file_size > limits.max_member_bytes or total > limits.max_total_bytes:
+            fail("SIZE_LIMIT", "Declared decompressed size exceeds the limit", category="policy", member=name)
     return {info.filename: info for info in members}
 
 
@@ -112,26 +112,26 @@ class PayloadReader(io.RawIOBase):
 
     def read(self, size=-1):
         self._checkClosed()
-        self._archive._ensure_open()
+        self._archive._check_open()
         remaining = self._info.file_size - self._count
         if size is None or size < 0:
             size = remaining or 1
         if size == 0:
             return b""
-        if size > self._archive.policy.max_read_bytes:
+        if size > self._archive.limits.max_read_bytes:
             fail("READ_LIMIT", "Read exceeds buffer limit; read in chunks instead",
                  category="policy", member=self._info.filename)
         # Include one byte to detect overflow without allocating an unbounded buffer.
-        if self._count > self._archive.policy.max_member_bytes:
-            fail("READ_BUDGET", "Actual decompressed reads exceed policy", category="policy", member=self._info.filename)
-        size = min(size, self._archive.policy.max_member_bytes - self._count + 1)
+        if self._count > self._archive.limits.max_member_bytes:
+            fail("READ_BUDGET", "Actual decompressed reads exceed the limit", category="policy", member=self._info.filename)
+        size = min(size, self._archive.limits.max_member_bytes - self._count + 1)
         try:
             data = self._stream.read(size)
         except (zipfile.BadZipFile, EOFError, OSError, RuntimeError, ValueError, zlib.error) as exc:
             raise USPPError("PAYLOAD_CORRUPT", "Cannot read ZIP payload", member=self._info.filename) from exc
         self._count += len(data)
-        if self._count > self._archive.policy.max_member_bytes:
-            fail("READ_BUDGET", "Actual decompressed reads exceed policy", category="policy", member=self._info.filename)
+        if self._count > self._archive.limits.max_member_bytes:
+            fail("READ_BUDGET", "Actual decompressed reads exceed the limit", category="policy", member=self._info.filename)
         if self._count > self._info.file_size or (not data and self._count != self._info.file_size):
             fail("PAYLOAD_SIZE", "Payload differs from its declared ZIP size", member=self._info.filename)
         return data

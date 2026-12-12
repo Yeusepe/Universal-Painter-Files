@@ -1,4 +1,5 @@
-"""Read-only codecs, independent of migration profiles and application runtimes."""
-from .hbo import decode_hbo, visit_hbo
+"""Pure byte decoders; none of them know about archives or projects."""
+from .hbo import decode_hbo
+from .image import Image, decode_image
 
-__all__ = ["decode_hbo", "visit_hbo"]
+__all__ = ["Image", "decode_hbo", "decode_image"]

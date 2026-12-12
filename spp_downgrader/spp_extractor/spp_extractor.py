@@ -243,6 +243,8 @@ class SPPExtractor:
             if isinstance(item, h5py.Group):
                 tree['children'][name] = self._build_structure_tree(item, child_path, seen)
             elif isinstance(item, h5py.Dataset):
+                if item.is_virtual or item.external:
+                    raise ValueError(f"Unsupported dataset stored in another file: {child_path}")
                 tree['children'][name] = {
                     'type': 'dataset',
                     'path': child_path,

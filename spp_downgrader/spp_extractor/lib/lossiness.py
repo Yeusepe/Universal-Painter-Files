@@ -96,3 +96,9 @@ def projection_loss_report(counts, dataset=None):
     prefix = f"{dataset}: " if dataset else ""
     return [f"{prefix}{field} is absent from the target schema; discards {count} source field instance(s)."
             for field, count in sorted(counts.items()) if count]
+
+
+def unknown_type_report(counts, dataset):
+    """Describe object types the target schema does not cover, which are copied as they are."""
+    return [f"{dataset}: {name} is an unrecognised object type; the target may not understand its {count} instance(s)."
+            for name, count in sorted(counts.items())]

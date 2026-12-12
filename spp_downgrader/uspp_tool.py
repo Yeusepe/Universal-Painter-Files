@@ -24,7 +24,6 @@ import struct
 
 TOOL_VERSION = "1.0.0"
 FORMAT_VERSION = 2
-SDK_ADAPTER_PROTOCOL = 1
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, "spp_extractor"))
@@ -62,6 +61,14 @@ def load_manifest(uspp_path):
         except KeyError:
             meta = {}
     return manifest, meta
+
+
+def has_sdk_edits(manifest):
+    """SDK edits live beside the Painter data, which is all this tool converts."""
+    return manifest.get("authored_document") is not None
+
+
+SDK_EDITS_ERROR = "this .uspp has SDK edits, which cannot be written into a .spp yet"
 
 
 def load_raster_manifest(uspp_path):
@@ -161,7 +168,7 @@ def _hbo_raster_requests(raw, dataset_path, s_label, t_label):
 
 
 def _migration_requirements_from_uspp(uspp_path, s_label, t_label, profile):
-    from lib.lossiness import cardinality_loss_report, projection_loss_report
+    from lib.lossiness import cardinality_loss_report, projection_loss_report, unknown_type_report
     requests, losses, errors = [], [], []
     needs_losses = any("object" in step.field_rekind.values() or step.schema for step in profile.steps)
     hr = None
@@ -190,6 +197,7 @@ def _migration_requirements_from_uspp(uspp_path, s_label, t_label, profile):
                         cardinality, projection = serializer.analyze_migration_losses(dataset_path=path)
                     losses.extend(cardinality_loss_report(cardinality, path))
                     losses.extend(projection_loss_report(projection, path))
+                    losses.extend(unknown_type_report(serializer.unknown_types, path))
                 except ValueError as exc:
                     errors.append(dict(dataset=path, message=str(exc)))
     return requests, losses, errors
@@ -239,7 +247,6 @@ def cmd_pack(args):
     emit_progress(-1, "Reading project…")
     ex = SPPExtractor(args.input, verbose=args.verbose)
     with ex.extract(decode_hbo=False) as extraction:
-        extraction.source_file = os.environ.get("USPP_SDK_SOURCE_NAME", extraction.source_file)
         emit_progress(0.10, "Compressing project…")
         cv = extraction.metadata.get("painter_version") or {}
         created = dict(cv) if cv.get("major") is not None else None
@@ -325,6 +332,9 @@ def cmd_info(args):
 
 def cmd_plan(args):
     manifest, meta = load_manifest(args.uspp)
+    if has_sdk_edits(manifest):
+        print(json.dumps({"error": SDK_EDITS_ERROR}))
+        return 2
     cv = created_version_of(manifest, meta)
     if not cv:
         print(json.dumps({"error": "no created_version in .uspp"}))
@@ -440,6 +450,9 @@ def cmd_raster_plan(args):
 
 def cmd_build(args):
     manifest, meta = load_manifest(args.uspp)
+    if has_sdk_edits(manifest):
+        print(f"error: {SDK_EDITS_ERROR}", file=sys.stderr)
+        return 2
     cv = created_version_of(manifest, meta)
     if not cv:
         print("error: no created_version in .uspp", file=sys.stderr)

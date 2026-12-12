@@ -1,8 +1,0 @@
-{
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:uspp:schema:metadata:1.0",
-  "title": "Opaque USPP metadata, hierarchy, or group inventory",
-  "description": "Archive-core treats these documents as objects; native HDF5 reconstruction requires stronger validation.",
-  "type": "object",
-  "additionalProperties": true
-}

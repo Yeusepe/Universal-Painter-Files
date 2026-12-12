@@ -114,6 +114,7 @@ class HBOSerializer(HelperMixin, ReaderMixin, InlineWriterMixin, RegistryWriterM
         self.raster_stats = {}
         self.cardinality_losses = Counter()
         self.projection_losses = Counter()
+        self.unknown_types = Counter()  # Types the target schema does not cover.
         self._source_synthetic_fields = set()
         self._output_synthetic_fields = set()
         self._overrides = {}
@@ -179,6 +180,12 @@ class HBOSerializer(HelperMixin, ReaderMixin, InlineWriterMixin, RegistryWriterM
         }
         return self._strip_fields_recursive(root)
 
+    def _target_format(self):
+        target = runtime.PROFILE.data.get("target_format", "inline")
+        if (self.ver_check, target) not in ((1, "registry"), (1, "inline"), (0, "inline")):
+            raise ValueError(f"Unsupported HBO migration: framing {self.ver_check} to {target}")
+        return target
+
     def analyze_migration_losses(self, dataset_path=None, max_array_items=None):
         """Count actual object/field removal through the last affected profile step.
 
@@ -199,6 +206,7 @@ class HBOSerializer(HelperMixin, ReaderMixin, InlineWriterMixin, RegistryWriterM
                 serializer = HBOSerializer(data)
                 serializer._source_synthetic_fields = synthetic
                 if index == affected[-1]:
+                    serializer._target_format()
                     serializer._migrate_root(step.blacklist, max_array_items)
                 else:
                     data = serializer.prune_and_reserialize(
@@ -206,6 +214,7 @@ class HBOSerializer(HelperMixin, ReaderMixin, InlineWriterMixin, RegistryWriterM
                         max_array_items, dataset_path=path)
                 cardinality.update(serializer.cardinality_losses)
                 projection.update(serializer.projection_losses)
+                self.unknown_types |= serializer.unknown_types
                 synthetic = serializer._output_synthetic_fields
                 path = step.dataset_renames.get(path, path)
             return cardinality, projection
@@ -315,12 +324,8 @@ class HBOSerializer(HelperMixin, ReaderMixin, InlineWriterMixin, RegistryWriterM
         self.cardinality_losses.clear()
         self.projection_losses.clear()
 
-        target_format = runtime.PROFILE.data.get("target_format", "inline")
+        if self._target_format() == "registry":
+            return self._transcode_v11_to_registry(blacklist, data_version, max_array_items)
         if self.ver_check == 1:
-            if target_format == "registry":
-                return self._transcode_v11_to_registry(blacklist, data_version, max_array_items)
-            if target_format == "inline":
-                return self._transcode_v11_registry(blacklist, data_version, max_array_items)
-        elif self.ver_check == 0 and target_format == "inline":
-            return self._transcode_inline_source(blacklist, data_version, max_array_items)
-        raise ValueError(f"Unsupported HBO migration: framing {self.ver_check} to {target_format}")
+            return self._transcode_v11_registry(blacklist, data_version, max_array_items)
+        return self._transcode_inline_source(blacklist, data_version, max_array_items)

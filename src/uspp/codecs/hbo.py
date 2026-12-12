@@ -1,57 +1,36 @@
-"""Bounded inspection readers adapted from hbo_decode and reserializer._readers.
+"""Bounded reader for Painter's HBO object streams.
 
-No transforms, profile imports, entry scanning, width guesses, or resynchronizing.
-Offsets refer to the complete original HBO payload, including its 12-byte header.
+Nothing is guessed, transformed or resynchronized: names, field order, type codes
+and raw bytes are reported as stored. Offsets refer to the complete payload.
 """
+from dataclasses import dataclass
 from importlib.resources import files
 import json
 import math
 import struct
-import time
-from ..diagnostics import Diagnostic, USPPError, fail
-from ..models import DecodePolicy, DecodedStream, freeze
+from ..errors import Budget, Diagnostic, fail
 
 MAGIC = 0x1B7C2FDD
 _PRIMITIVE_SIZES = {
     family: {int(code): int(size) for code, size in sizes.items()}
-    for family, sizes in json.loads((files("uspp.codecs") / "primitive_sizes.json").read_text("utf-8")).items()
+    for family, sizes in json.loads((files(__package__) / "primitive_sizes.json").read_text("utf-8")).items()
     if family in ("inline", "registry")
 }
 
 
-class DecodeBudget:
-    def __init__(self, policy, cancel=None):
-        self.policy = policy
-        self.cancel = cancel
-        self.deadline = time.monotonic() + policy.max_milliseconds / 1000
-        self.bytes = 0
-        self.nodes = 0
-
-    def check(self):
-        if self.cancel is not None and self.cancel.is_set():
-            fail("CANCELLED", "HBO inspection cancelled", category="cancelled")
-        if time.monotonic() > self.deadline:
-            fail("HBO_TIME_LIMIT", "HBO inspection time budget exceeded", category="policy")
-
-    def claim_bytes(self, size):
-        self.check()
-        if size > self.policy.max_bytes - self.bytes:
-            fail("HBO_BYTE_LIMIT", "HBO inspection byte budget exceeded", category="policy")
-        self.bytes += size
-
-    def claim_node(self, depth):
-        self.check()
-        if depth > self.policy.max_depth:
-            fail("HBO_DEPTH_LIMIT", "HBO nesting exceeds policy", category="policy")
-        if self.nodes >= self.policy.max_nodes:
-            fail("HBO_NODE_LIMIT", "HBO node budget exceeded", category="policy")
-        self.nodes += 1
+@dataclass(frozen=True)
+class Document:
+    encoding: str
+    data_version: int
+    tree: dict
+    registry: tuple = ()
+    diagnostics: tuple = ()
 
 
 class _Reader:
     def __init__(self, raw, budget, visitor=None):
         self.raw, self.budget = raw, budget
-        self.policy = budget.policy
+        self.limits = budget.limits
         self.pos, self.limit = 0, len(raw)
         self.registry = []
         self.diagnostics = []
@@ -77,14 +56,14 @@ class _Reader:
 
     def count(self, size=4):
         count = self.uint(size)
-        if count > self.policy.max_items:
-            self.error("HBO_COUNT_LIMIT", "Declared item count exceeds policy", category="policy")
+        if count > self.limits.max_items:
+            self.error("HBO_COUNT_LIMIT", "Declared item count exceeds the limit", category="policy")
         return count
 
     def string(self):
         count = self.uint()
-        if count > self.policy.max_string_bytes:
-            self.error("HBO_STRING_LIMIT", "Declared string length exceeds policy", category="policy")
+        if count > self.limits.max_string_bytes:
+            self.error("HBO_STRING_LIMIT", "Declared string length exceeds the limit", category="policy")
         offset = self.pos
         return self.take(count), offset
 
@@ -197,8 +176,8 @@ class _Reader:
             if table or index >= len(self.registry):
                 self.error("HBO_TYPE_REFERENCE", "Registry type index is unavailable")
             return self.registry[index]
-        if len(self.registry) >= self.policy.max_types:
-            self.error("HBO_TYPE_LIMIT", "Registry type count exceeds policy", category="policy")
+        if len(self.registry) >= self.limits.max_types:
+            self.error("HBO_TYPE_LIMIT", "Registry type count exceeds the limit", category="policy")
         name, offset = self.name()
         fields = []
         count = self.count()
@@ -272,8 +251,8 @@ class _Reader:
             if tag not in (0x12, 0x13):
                 self.error("HBO_ROOT_TAG", "Registry root tag is unsupported", category="unsupported", offset=12)
             declared_types = self.count()
-            if declared_types > self.policy.max_types:
-                self.error("HBO_TYPE_LIMIT", "Declared registry types exceed policy", category="policy")
+            if declared_types > self.limits.max_types:
+                self.error("HBO_TYPE_LIMIT", "Declared registry types exceed the limit", category="policy")
             # Both a leading table and append-on-first-use definitions exist in the engine.
             if self.raw[self.pos:self.pos + 4] == b"\xff\xff\xff\xff":
                 for _ in range(declared_types):
@@ -289,54 +268,22 @@ class _Reader:
             tree.update(registry_layout=layout, header_type_count=declared_types, root_tag=tag)
         if self.pos != len(self.raw):
             self.error("HBO_TRAILING_BYTES", "Uninterpreted bytes follow the root object; raw stream is preserved", category="unsupported")
-        self.budget.check()
-        return tree, self.encoding, version
+        return Document(self.encoding, version, tree, tuple(self.registry), tuple(self.diagnostics))
 
 
-def visit_hbo(raw, visitor, *, policy=None, cancel=None):
-    """Visit every native value in child-before-parent order without freezing a tree.
-
-    The visitor returns each child's representation in its parent (for example,
-    a record ID). Names, field order, type codes and raw byte ranges are unchanged.
-    The returned DecodedStream reports parse failures; records from an interrupted
-    parse are not a complete stream. Cancellation still raises.
-    """
-    return decode_hbo(raw, policy=policy, cancel=cancel, _visitor=visitor)
+def is_hbo(raw):
+    return raw[:4] == MAGIC.to_bytes(4, "little")
 
 
-def decode_hbo(raw, *, dataset=None, member=None, policy=None, cancel=None, _budget=None, _claimed=False, _visitor=None):
-    """Inspect immutable bytes; unsupported/malformed content returns an opaque result.
+def decode_hbo(raw, *, visitor=None, limits=None, cancel=None):
+    """Decode a complete payload or raise USPPError with the failing offset.
 
-    Programmer errors raise TypeError/ValueError. Data failures are diagnostics,
-    preserving the complete supplied bytes; no partial tree implies full coverage.
-    Cancellation raises USPPError instead of classifying the source as invalid.
+    A visitor receives every value, children before parents, and returns what its
+    parent stores for it (for example a record ID), so the tree need not fit in memory.
     """
     if not isinstance(raw, bytes):
-        raise TypeError("raw must be immutable bytes")
-    policy = policy if policy is not None else DecodePolicy()
-    if not isinstance(policy, DecodePolicy):
-        raise TypeError("policy must be a DecodePolicy")
-    budget = _budget if _budget is not None else DecodeBudget(policy, cancel)
-    reader = _Reader(raw, budget, _visitor)
-    before = budget.nodes
-    encoding, version, tree = None, None, None
-    if len(raw) >= 12:
-        _, family, version = struct.unpack_from("<III", raw)
-        encoding = {0: "inline", 1: "registry"}.get(family)
-    try:
-        if not _claimed:
-            budget.claim_bytes(len(raw))
-        tree, encoding, version = reader.parse()
-        diagnostics = tuple(Diagnostic(d.code, d.message, severity=d.severity, category=d.category,
-                                       dataset=dataset, member=member, offset=d.offset) for d in reader.diagnostics)
-        return DecodedStream(dataset, member, encoding, version, "decoded", freeze(tree), diagnostics, raw,
-                             len(raw), tuple(freeze(v) for v in reader.registry), budget.nodes - before)
-    except USPPError as exc:
-        d = exc.diagnostic
-        if d.category == "cancelled":
-            raise
-        diagnostic = Diagnostic(d.code, d.message, category=d.category, member=member, dataset=dataset,
-                                offset=d.offset if d.offset is not None else reader.pos)
-        status = {"unsupported": "unsupported", "policy": "limited"}.get(d.category, "invalid")
-        return DecodedStream(dataset, member, encoding, version, status, None, (diagnostic,), raw,
-                             len(raw), (), budget.nodes - before)
+        raise TypeError("raw must be bytes")
+    budget = Budget(limits, cancel)
+    if len(raw) > budget.limits.max_decode_bytes:
+        fail("HBO_BYTE_LIMIT", "HBO payload exceeds the limit", category="policy", offset=0)
+    return _Reader(raw, budget, visitor).parse()

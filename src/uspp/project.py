@@ -1,504 +1,402 @@
-"""Consumer project model: one source reader, lazy values and portable authoring."""
-from collections.abc import Mapping, Sequence
-from contextlib import ExitStack
+"""Open a project, read or edit its features, and save it."""
 from array import array
+from collections.abc import Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
-from pathlib import Path
 import json
+from pathlib import Path
 import tempfile
 import cbor2
-
+from . import _model
+from ._index import Index
+from ._io import plain
 from .archive import Archive
-from .diagnostics import USPPError, fail
-from .models import DecodePolicy, plain, _binary_view
-from ._project_index import ProjectIndex
-from ._source_model import KINDS as _KINDS
+from .assets import Asset
+from .codecs.image import parse_toc
+from .errors import USPPError, fail
 
-
-_EDITS_MEMBER = "document/edits.cbor"
+DOCUMENT = "paint/document.bin"
+_EDITS = "document/edits.cbor"
 _MISSING = object()
-_COLLECTION_TYPES = {"layers": ("DataLayerColor", "DataLayerGroup"),
-                     "strokes": ("DataStroke", "DataStroke3D")}
+_NODE = "SELECT id,dataset,kind,offset,occurrence,type,data FROM nodes "
+_ITEMS = """SELECT i.data,n.id,n.dataset,n.kind,n.offset,n.occurrence,n.type,n.data
+            FROM items i LEFT JOIN nodes n ON n.id=i.child WHERE i.owner=? """
+
+
+@dataclass(frozen=True)
+class RawValue:
+    """A stored value whose meaning is unknown; bytes(value) is exactly what the file holds."""
+    code: int
+    data: bytes
+
+    def __bytes__(self):
+        return self.data
 
 
 @dataclass(frozen=True)
 class SampleBlock:
-    """Flat numeric position samples; source matrices remain on the stroke node."""
+    """Flat stroke positions; pressure and tilt only where every point stores them."""
     positions: array
     dimensions: int
-    coordinate_space: str
     pressure: array | None
     tilt: array | None
 
 
-_ITEMS_QUERY = """SELECT i.child,i.data,n.dataset,n.kind,n.offset,n.occurrence,n.type,n.data
-                  FROM items i LEFT JOIN nodes n ON n.id=i.child WHERE i.owner=?"""
-
-
-class NativeValue:
-    """An uninterpreted value, with exact bytes rather than a guessed meaning."""
-    def __init__(self, project, dataset, data):
-        self.project, self.dataset, self.native = project, dataset, data
-
-    def __bytes__(self):
-        self.project._check()
-        return self.native["raw"]
+@dataclass(frozen=True)
+class ResourceReference:
+    node_id: str
+    kind: str
+    field: str
+    identifier: str
 
 
 class Values(Sequence):
-    """A native array; reads selected rows instead of loading the entire history."""
-    def __init__(self, project, identity, dataset, count):
-        self.project, self.identity, self.dataset, self.count = project, identity, dataset, count
+    """A stored array that reads only the items you ask for."""
+    def __init__(self, project, record, count):
+        self.project, self._identity, self._count = project, record[0], count
+        self.id = _public_id(record)
 
     def __len__(self):
-        self.project._check()
-        return self.count
+        return self._count
 
-    @property
-    def id(self):
+    def _rows(self, condition="", *arguments):
         self.project._check()
-        return self.project._index.public_id(self.identity)
+        rows = self.project._index.db.execute(_ITEMS + condition + " ORDER BY i.position", (self._identity, *arguments))
+        for data, *record in rows:
+            yield self.project._wrap(record) if data is None else self.project._value(cbor2.loads(data))
+
+    def __iter__(self):
+        return self._rows()
 
     def __getitem__(self, position):
-        self.project._check()
         if isinstance(position, slice):
-            start, stop, step = position.indices(self.count)
+            start, stop, step = position.indices(self._count)
             if step == 1:
-                rows = self.project._index.db.execute(_ITEMS_QUERY + " AND i.position>=? AND i.position<? ORDER BY i.position",
-                                                      (self.identity, start, stop))
-                return [self.project._array_value(self.dataset, row) for row in rows]
+                return list(self._rows("AND i.position>=? AND i.position<?", start, stop))
             return [self[i] for i in range(start, stop, step)]
-        if position < 0:
-            position += self.count
-        row = self.project._index.db.execute(_ITEMS_QUERY + " AND i.position=?",
-                                            (self.identity, position)).fetchone()
-        if row is None:
-            raise IndexError(position)
-        return self.project._array_value(self.dataset, row)
-
-    def __iter__(self):
-        self.project._check()
-        rows = self.project._index.db.execute(_ITEMS_QUERY + " ORDER BY i.position", (self.identity,))
-        while block := rows.fetchmany(256):
-            self.project._check()
-            for row in block:
-                yield self.project._array_value(self.dataset, row)
-
-
-class Properties(Mapping):
-    def __init__(self, node):
-        self.node = node
-
-    def __iter__(self):
-        # Duplicate names remain in node.native; name lookup reports ambiguity.
-        return iter(dict.fromkeys([f["name"] for f in self.node._native["fields"] if isinstance(f["name"], str)] +
-                                  [k for k in self.node.project._edits.get(self.node.id, {}) if isinstance(k, str)]))
-
-    def __len__(self):
-        return sum(1 for _ in self)
-
-    def __getitem__(self, name):
-        return self.node.get(name)
+        for value in self._rows("AND i.position=?", position + self._count if position < 0 else position):
+            return value
+        raise IndexError(position)
 
 
 class Node:
-    def __init__(self, project, identity, *, record=None):
-        self.project, self._identity = project, identity
-        project._check()
-        dataset, kind, offset, occurrence, native_type, data = record or project._index.record(identity)
-        self.dataset, self.native_type = dataset, native_type
-        self._native = cbor2.loads(data)
-        self.id = f"{dataset}@{offset}:{kind}:{occurrence}"
+    """One stored object. Unknown types and fields are as accessible as known ones."""
+    def __init__(self, project, record):
+        self.project, self.id = project, _public_id(record)
+        self.dataset, self.native_type = record[1], record[5]
+        self._fields = cbor2.loads(record[6])["fields"]
 
     @property
     def kind(self):
-        return _KINDS.get(self.native_type, "native_extension")
-
-    def related(self, role):
-        """Source-ordered domain relation; raw fields remain available through get()."""
-        from ._source_model import related
-        self.project._check()
-        return related(self,role)
-
-    def view(self, *, stack=None):
-        """Shared source facts and references; not evaluated target appearance."""
-        from ._source_model import view
-        self.project._check()
-        return view(self,stack)
+        return _model.KINDS.get(self.native_type, "unknown")
 
     @property
-    def stacks(self): return self.related('stacks') or ()
-    @property
-    def layers(self): return self.related('layers') or ()
-    @property
-    def actions(self): return self.related('actions') or ()
-    @property
-    def sources(self): return self.related('sources') or ()
-    @property
-    def channels(self): return self.related('channels') or ()
-    @property
-    def asset(self):
-        from ._source_model import resource_identifier
-        identifier = resource_identifier(self)
-        return self.project.asset(identifier) if identifier else None
+    def names(self):
+        """Every property name, stored or added, in order."""
+        added = [k for k in self.project._edits.get(self.id, {}) if isinstance(k, str)]
+        return tuple(dict.fromkeys([f["name"] for f in self._fields] + added))
 
-    @property
-    def native(self):
-        self.project._check()
-        # Return a detached view: native description is not the authoring API.
-        result = _binary_view(self._native, dataset=self.dataset,
-            member=self.project.archive._dataset_map[self.dataset].data_file, digest=None,
-            embed_binary=False, max_embed_bytes=0)[0]
-        for field in result["fields"]:
-            if "node_id" in field["value"]:
-                field["value"] = {"$ref": self.project._index.public_id(field["value"]["node_id"])}
-        return result
-
-    @property
-    def properties(self):
-        return Properties(self)
-
-    def _field_index(self, name):
+    def _position(self, name):
         if type(name) is int:
-            if not 0 <= name < len(self._native["fields"]):
+            if not 0 <= name < len(self._fields):
                 raise IndexError(name)
             return name
         if not isinstance(name, str) or not name:
-            raise ValueError("Use a nonempty property name or an ordered field index")
-        matches = [i for i, field in enumerate(self._native["fields"]) if field["name"] == name]
-        if len(matches) > 1:
-            fail("PROJECT_PROPERTY_AMBIGUOUS", f"Property {name!r} occurs more than once; use an ordered field index", dataset=self.dataset)
-        return matches[0] if matches else None
+            raise ValueError("Use a property name or an ordered field index")
+        found = [i for i, field in enumerate(self._fields) if field["name"] == name]
+        if len(found) > 1:
+            fail("PROPERTY_AMBIGUOUS", f"Property {name!r} occurs more than once; use its field index", dataset=self.dataset)
+        return found[0] if found else None
+
+    def type_code(self, name):
+        """The stored HBO type code of a property, or None."""
+        position = self._position(name)
+        return self._fields[position]["value"].get("code") if position is not None else None
 
     def get(self, name, default=_MISSING):
+        """Read a property by name, or by field index when a name occurs twice."""
         self.project._check()
-        index = self._field_index(name)
+        position = self._position(name)
         edits = self.project._edits.get(self.id, {})
-        if index is not None and index in edits:
-            return edits[index]
-        if name in edits:
-            return edits[name]
-        if index is not None:
-            field = self._native["fields"][index]
-            if isinstance(field["name"], str) and field["name"] in edits:
-                return edits[field["name"]]
-            return self.project._value(self.dataset, field["value"])
-        if default is not _MISSING:
-            return default
-        raise KeyError(name)
+        # Edits to stored fields use the field index; older files used its name.
+        for key in (name,) if position is None else (position, self._fields[position]["name"]):
+            if key in edits:
+                return edits[key]
+        if position is not None:
+            return self.project._value(self._fields[position]["value"])
+        if default is _MISSING:
+            raise KeyError(name)
+        return default
 
     def set(self, name, value):
+        """Change or add a property. Edits live in the .uspp and are not written into .spp files."""
         self.project._check()
-        index = self._field_index(name)
-        value = cbor2.loads(cbor2.dumps(value))
+        position = self._position(name)
+        value = cbor2.loads(cbor2.dumps(value))  # Detach it, and refuse what cannot be saved.
         edits = self.project._edits.setdefault(self.id, {})
-        if index is not None:
-            field_name = self._native["fields"][index]["name"]
-            if isinstance(field_name, str):
-                edits.pop(field_name, None)
-        edits[index if index is not None else name] = value
+        if position is not None:
+            edits.pop(self._fields[position]["name"], None)
+        edits[name if position is None else position] = value
+
+    def select(self, path):
+        """Follow property names and array positions, e.g. ["materials", 0, "stacks"]."""
+        value = self
+        for step in path:
+            value = value.get(step) if hasattr(value, "get") else value[step]
+        return value
+
+    @property
+    def _name_field(self):
+        return "sceneMaterialName" if self.native_type == "DataMaterial" else "label"
 
     @property
     def name(self):
-        return self.get("sceneMaterialName" if self.native_type == "DataMaterial" else "label", "")
+        return self.get(self._name_field, "")
 
     @name.setter
     def name(self, value):
         if not isinstance(value, str):
             raise TypeError("Node names must be strings")
-        self.set("sceneMaterialName" if self.native_type == "DataMaterial" else "label", value)
+        self.set(self._name_field, value)
 
     @property
     def children(self):
-        """Contained objects in source order; dependencies are ordinary properties."""
-        for index, field in enumerate(self._native["fields"]):
-            edits = self.project._edits.get(self.id, {})
-            name = field["name"]
-            if index in edits:
-                value = edits[index]
-            elif isinstance(name, str) and name in edits:
-                value = edits[name]
-            else:
-                value = self.project._value(self.dataset, field["value"])
-            if isinstance(value, Node):
-                yield value
-            elif isinstance(value, Values):
-                for item in value:
-                    if isinstance(item, Node):
-                        yield item
+        """Contained objects in stored order."""
+        for position in range(len(self._fields)):
+            value = self.get(position)
+            for item in value if isinstance(value, Values) else (value,):
+                if isinstance(item, Node):
+                    yield item
+
+    def related(self, role):
+        """A known relation such as "layers" or "mask"; ValueError when the type has none."""
+        return _model.related(self, role)
+
+    def view(self, stack=None):
+        """Known facts as a dict. Pass the material stack to limit channels to those it declares."""
+        return _model.view(self, stack)
+
+    stacks = property(lambda self: self.related("stacks") or ())
+    layers = property(lambda self: self.related("layers") or ())
+    actions = property(lambda self: self.related("actions") or ())
+    sources = property(lambda self: self.related("sources") or ())
+    channels = property(lambda self: self.related("channels") or ())
 
     @property
-    def samples(self):
-        """Iterate numeric blocks without constructing a point list for the stroke.
+    def asset(self):
+        identifier = _model.resource_identifier(self)
+        return self.project.asset(identifier) if identifier else None
 
-        Only pressure/tilt stored on each point are paired with that point. Other
-        source curves remain accessible as properties; no pairing is invented.
-        """
-        if self.kind != "stroke":
-            raise TypeError("Only stroke nodes have sample blocks")
-        points = self.get("points", ())
-        for start in range(0, len(points), 1024):
-            yield self.read_samples(start)
-
-    def read_samples(self, start=0, count=1024):
-        """Read a selected point block; bindings can page without replaying history."""
-        if self.kind != "stroke":
-            raise TypeError("Only stroke nodes have sample blocks")
-        if type(start) is not int or start < 0 or type(count) is not int or count < 1:
-            raise ValueError("Sample start must be nonnegative and count positive")
-        dimensions = 3 if self.native_type == "DataStroke3D" else 2
-        positions, pressures, tilts = array('f'), [], []
-        for point in self.get("points", ())[start:start+count]:
-            position = point.get("position")
-            if len(position) != dimensions:
-                fail("STROKE_POSITION_UNSUPPORTED", "Stroke position dimensions disagree with native stroke type", category="unsupported")
-            positions.extend(map(float, position))
-            pressures.append(point.get("pressure", None))
-            tilts.append(point.get("tilt", None))
-        return _sample_block(positions, dimensions, pressures, tilts)
+    def samples(self, size=1024):
+        """Yield a stroke's points as numeric blocks, without loading the whole history."""
+        if self.native_type not in _model.STROKES:
+            raise TypeError("Only strokes have samples")
+        dimensions, points = 3 if self.native_type == "DataStroke3D" else 2, self.get("points", ())
+        for start in range(0, len(points), size):
+            block = points[start:start + size]
+            positions = [point.get("position") for point in block]
+            if any(len(position) != dimensions for position in positions):
+                fail("STROKE_POSITION", "Stroke positions disagree with the stroke type", category="unsupported", dataset=self.dataset)
+            pressure, tilt = ([point.get(name, None) for point in block] for name in ("pressure", "tilt"))
+            yield SampleBlock(array("f", (n for p in positions for n in p)), dimensions,
+                              None if None in pressure else array("f", pressure),
+                              None if None in tilt else array("f", (n for t in tilt for n in t)))
 
 
 class Project:
-    """Open a project and use named features without decoding source records.
+    """Use uspp.open() in a with block. A project and its nodes are single-threaded.
 
-    Handles and their node/array views are single-threaded and owned by a with
-    block. Authored properties are portable SDK edits, not native SPP rewrites.
-    Pass an existing LegacyBackend to read SPP through its isolated source reader;
-    the project owns and removes the packed intermediate when closed.
+    Edits are stored beside the untouched source data, so nothing in the original
+    file is lost. Painter does not see them: the converter refuses edited projects.
     """
     @classmethod
-    def open(cls, path, *, policy=None, decode_policy=None, cancel=None, backend=None):
+    def open(cls, path, *, limits=None, cancel=None, converter=None):
+        """Open a .uspp, or a .spp when given a Converter."""
         self = cls()
-        self._closed = False
-        self._resources = ExitStack()
-        self._cancel = cancel
-        self.decode_policy = decode_policy or DecodePolicy(max_bytes=1024**3,
-            max_nodes=100_000_000, max_items=10_000_000, max_milliseconds=3_600_000)
-        if not isinstance(self.decode_policy, DecodePolicy):
-            raise TypeError("decode_policy must be a DecodePolicy")
-        self._edits = {}
-        self._diagnostics = []
-        self._asset_resources = None
+        self._closed, self._resources = False, ExitStack()
+        self._edits, self._diagnostics = {}, []
+        self._store = self._urls = None
         try:
-            if backend is not None:
-                directory = self._resources.enter_context(tempfile.TemporaryDirectory(prefix="uspp-source-"))
-                packed = Path(directory) / "source.uspp"
-                backend.pack(path, packed, cancel=cancel)
+            if converter is not None:
+                packed = self._temporary() / "source.uspp"
+                converter.pack(path, packed, cancel=cancel)
                 path = packed
-                if policy is None:
-                    policy = backend.archive_policy
-            self.archive = self._resources.enter_context(Archive.open(path, policy=policy))
-            directory = self._resources.enter_context(tempfile.TemporaryDirectory(prefix="uspp-project-"))
-            self._index = ProjectIndex(directory)
-            self._resources.callback(self._index.close)
-            self.archive._ensure_supported()
-            descriptor = self.archive.manifest.get("authored_document")
-            if descriptor is not None:
-                if not isinstance(descriptor, Mapping) or dict(descriptor) != dict(version=1, edits=_EDITS_MEMBER):
-                    fail("PROJECT_FORMAT_UNSUPPORTED", "Authored document descriptor is unsupported", category="unsupported")
-                from ._documents import validate_document
-                member = self.archive._members.get(_EDITS_MEMBER)
-                if member is None:
-                    fail("PROJECT_EDITS_MISSING", "Authored property data is missing", category="missing_resource")
-                if member.file_size > self.archive.policy.max_json_bytes:
-                    fail("PROJECT_EDITS_LIMIT", "Authored properties exceed metadata byte policy", category="policy")
-                try:
-                    with self.archive.open_member(_EDITS_MEMBER) as source:
-                        edits = cbor2.load(source, max_depth=self.archive.policy.max_json_depth,
-                                          allow_duplicate_keys=False)
-                except cbor2.CBORDecodeError as error:
-                    raise USPPError("PROJECT_EDITS_INVALID", "Authored property data is not valid CBOR") from error
-                validate_document(edits, "authored-edits.schema.json")
-                self._edits = edits["nodes"]
+            elif Path(path).suffix.lower() == ".spp":
+                fail("CONVERTER_REQUIRED", "Opening a .spp needs converter=uspp.Converter(...)", category="missing_resource")
+            self.archive = self._resources.enter_context(Archive.open(path, limits=limits, cancel=cancel))
+            self.archive._check_supported()
+            if self.archive.manifest.get("authored_document") is not None:
+                self._edits = self._read_edits()
             return self
         except BaseException:
             self.close()
             raise
 
+    def _temporary(self):
+        return Path(self._resources.enter_context(tempfile.TemporaryDirectory(prefix="uspp-")))
+
+    def _read_edits(self):
+        if plain(self.archive.manifest["authored_document"]) != dict(version=1, edits=_EDITS):
+            fail("EDITS_UNSUPPORTED", "Stored edits use an unsupported format", category="unsupported")
+        edits = self._decode_edits(self.archive.read_member(_EDITS, self.archive.limits.max_json_bytes))
+        nodes = edits.get("nodes") if isinstance(edits, dict) and edits.get("version") == 1 else None
+        if not isinstance(nodes, dict) or any(
+                not isinstance(node, str) or not isinstance(changes, dict)
+                or any(not (isinstance(k, str) and k or type(k) is int and k >= 0) for k in changes)
+                for node, changes in nodes.items()):
+            fail("EDITS_INVALID", "Stored edits are malformed", member=_EDITS)
+        return nodes
+
+    def _decode_edits(self, raw):
+        try:
+            return cbor2.loads(raw, max_depth=self.archive.limits.max_depth, allow_duplicate_keys=False)
+        except cbor2.CBORDecodeError as error:
+            raise USPPError("EDITS_INVALID", "Edits are malformed or nested too deeply", member=_EDITS) from error
+
     def _check(self):
         if self._closed:
             fail("PROJECT_CLOSED", "Project has been closed", category="lifecycle")
-        if self._cancel is not None and self._cancel.is_set():
-            fail("CANCELLED", "Project operation cancelled", category="cancelled")
+        if self.archive.cancel is not None and self.archive.cancel.is_set():
+            fail("CANCELLED", "Operation cancelled", category="cancelled")
 
-    def _load(self, dataset):
-        self._check()
-        return self._index.load(self.archive, dataset, self.decode_policy, self._cancel)
+    @property
+    def _index(self):
+        if self._store is None:
+            self._store = Index(self._temporary())
+            self._resources.callback(self._store.close)
+        return self._store
 
-    def dataset(self, name):
-        result = self._load(name)
-        if result["root"] is None:
-            return None
-        return Node(self, result["root"])
+    @property
+    def version(self):
+        """The Painter version that saved the project, e.g. "12.1", or None."""
+        created = self.archive.manifest.get("created_version")
+        return f"{created['major']}.{created.get('minor') or 0}" if created and "major" in created else None
+
+    @property
+    def edited(self):
+        return any(self._edits.values())
+
+    def _objects(self, types=None, datasets=(DOCUMENT,)):
+        for dataset in datasets:
+            self._check()
+            self._index.load(self.archive, dataset)
+            query, arguments = _NODE + "WHERE dataset=? AND kind='object'", [dataset]
+            if types is not None:
+                query += f" AND type IN ({','.join('?' * len(types))})"
+                arguments += types
+            for record in self._index.db.execute(query + " ORDER BY offset,id", arguments):
+                self._check()
+                yield Node(self, record)
 
     @property
     def root(self):
-        return self.dataset("paint/document.bin")
+        return self.dataset(DOCUMENT)
+
+    def dataset(self, name):
+        """The root node of a dataset, or None when it is not a Painter object stream."""
+        self._check()
+        identity = self._index.load(self.archive, name)
+        return None if identity is None else self._wrap(self._index.db.execute(_NODE + "WHERE id=?", (identity,)).fetchone())
 
     @property
     def texture_sets(self):
         root = self.root
-        if root is None:
-            return ()
-        return (root,) if root.kind == 'texture_set' else root.related('texture_sets') or ()
+        return (root,) if root.kind == "texture_set" else root.related("texture_sets") or ()
 
     @property
     def layers(self):
-        return tuple(self._of_types(_COLLECTION_TYPES["layers"]))
+        """Every layer and group, at any depth, in stored order."""
+        return tuple(self._objects(_model.LAYERS))
 
     @property
     def strokes(self):
-        return self._of_types(_COLLECTION_TYPES["strokes"])
-
-    def _of_types(self, types):
-        self._load("paint/document.bin")
-        placeholders = ",".join("?" for _ in types)
-        rows = self._index.db.execute(f"SELECT id FROM nodes WHERE dataset=? AND type IN ({placeholders}) ORDER BY offset,id",
-            ("paint/document.bin", *types))
-        for row in rows:
-            yield Node(self, row[0])
-
-    def read_nodes(self, *, collection="nodes", after=None, count=256):
-        """Read a retryable page; the last node ID selects the following page."""
-        self._check()
-        if collection not in ("nodes", "layers", "strokes") or type(count) is not int or not 1 <= count <= 1024:
-            raise ValueError("Choose nodes/layers/strokes and a page size from 1 through 1024")
-        paths = [d.path for d in self.archive.iter_datasets()] if collection == "nodes" else ["paint/document.bin"]
-        offset, occurrence = -1, -1
-        if after is not None:
-            previous = self.get(after)
-            if not isinstance(previous, Node) or previous.dataset not in paths:
-                raise ValueError("Page position must be a node in the selected collection's datasets")
-            paths = paths[paths.index(previous.dataset):]
-            _, _, offset, occurrence, _, _ = self._index.record(previous._identity)
-        result = []
-        for path in paths:
-            try:
-                self._load(path)
-            except USPPError as error:
-                if error.diagnostic.category == "cancelled":
-                    raise
-                if error.diagnostic not in self._diagnostics:
-                    self._diagnostics.append(error.diagnostic)
-                continue
-            query = "SELECT id,dataset,kind,offset,occurrence,type,data FROM nodes WHERE dataset=? AND kind='object' AND (offset,occurrence)>(?,?)"
-            arguments = [path, offset, occurrence]
-            if collection in _COLLECTION_TYPES:
-                types = _COLLECTION_TYPES[collection]
-                query += " AND type IN (" + ",".join("?" for _ in types) + ")"
-                arguments.extend(types)
-            query += " ORDER BY offset,occurrence LIMIT ?"
-            arguments.append(count-len(result))
-            for row in self._index.db.execute(query, arguments):
-                result.append(Node(self, row[0], record=row[1:]))
-            if len(result) == count:
-                break
-            offset, occurrence = -1, -1
-        return result
+        return self._objects(_model.STROKES)
 
     @property
     def nodes(self):
-        for dataset in self.archive.iter_datasets():
+        """Every object in every dataset. Undecodable datasets are listed in diagnostics."""
+        return self._everything()
+
+    def _everything(self, types=None):
+        for dataset in self.archive.datasets:
             try:
-                self._load(dataset.path)
+                yield from self._objects(types, (dataset,))
             except USPPError as error:
-                if error.diagnostic.category == "cancelled":
+                if error.diagnostic.category in ("cancelled", "lifecycle"):
                     raise
                 if error.diagnostic not in self._diagnostics:
                     self._diagnostics.append(error.diagnostic)
-                continue
-            rows = self._index.db.execute("SELECT id FROM nodes WHERE dataset=? AND kind='object' ORDER BY offset,id", (dataset.path,))
-            for row in rows:
-                self._check()
-                yield Node(self, row[0])
 
     @property
     def diagnostics(self):
         return tuple(self._diagnostics)
 
-    def open_dataset(self, name):
-        """Open exact original bytes, including datasets with unknown encodings."""
-        self._check()
-        return self.archive.open_dataset(name)
+    def resource_references(self):
+        """Yield every known field that names an image, material, shader or similar resource."""
+        for node in self._everything([native_type for native_type, _ in _model.RESOURCE_FIELDS]):
+            for (native_type, field), kind in _model.RESOURCE_FIELDS.items():
+                if native_type == node.native_type and isinstance(value := node.get(field, None), str) and value:
+                    yield ResourceReference(node.id, kind, field, value)
 
     @property
     def assets(self):
-        """All logical datasets, including opaque resources, without decoding the graph."""
-        from .assets import Asset
         self._check()
-        return tuple(Asset(self, dataset) for dataset in self.archive.iter_datasets())
+        return tuple(Asset(self, info) for info in self.archive.datasets.values())
 
     def asset(self, identifier):
-        """Select a logical dataset or an exact resource-table identifier; no host I/O."""
-        from .assets import Asset
+        """Find an asset by dataset path or by the resource URL a node refers to."""
         self._check()
-        dataset = self.archive._dataset_map.get(identifier)
-        if dataset is None:
-            if self._asset_resources is None:
-                from .embedded_resources import inspect_embedded_resources
-                self._asset_resources = inspect_embedded_resources(self.archive, policy=self.decode_policy, cancel=self._cancel)
-            matches = [entry for entry in self._asset_resources.entries if entry.identifier_text == identifier]
-            if len(matches) != 1 or matches[0].status != 'matched':
-                fail('ASSET_UNRESOLVED', 'Asset identifier has no unique supported source association', category='missing_resource')
-            dataset = self.archive._dataset_map[matches[0].payload['dataset']]
-        return Asset(self, dataset)
+        datasets = self.archive.datasets
+        if identifier not in datasets:
+            if self._urls is None:
+                toc = self.archive.read_dataset("resources.toc") if "resources.toc" in datasets else b""
+                self._urls = {url for kind, url in parse_toc(toc, limits=self.archive.limits, cancel=self.archive.cancel)
+                              if kind == "Alg::ResourceImage"}
+            path = "resources/" + identifier.rpartition("?version=")[2]
+            if identifier not in self._urls or path not in datasets:
+                fail("ASSET_NOT_FOUND", "Identifier does not name an asset stored in this project", category="missing_resource")
+            identifier = path
+        return Asset(self, datasets[identifier])
 
     def get(self, identity):
+        """Find a node or array again by the id it had in this or an earlier session."""
         try:
             dataset, location = identity.rsplit("@", 1)
             offset, kind, occurrence = location.split(":")
-            offset, occurrence = int(offset), int(occurrence)
-        except (ValueError, AttributeError) as exc:
-            raise ValueError("Not a project node ID") from exc
-        self._load(dataset)
-        row = self._index.db.execute("SELECT id FROM nodes WHERE dataset=? AND offset=? AND kind=? AND occurrence=?",
-                                    (dataset, offset, kind, occurrence)).fetchone()
-        if row is None:
+            key = dataset, int(offset), kind, int(occurrence)
+        except (ValueError, AttributeError) as error:
+            raise ValueError("Not a project node id") from error
+        self._check()
+        self._index.load(self.archive, dataset)
+        record = self._index.db.execute(_NODE + "WHERE dataset=? AND offset=? AND kind=? AND occurrence=?", key).fetchone()
+        if record is None:
             raise KeyError(identity)
-        return self._node_value(row[0], self._index.record(row[0]))
+        return self._wrap(record)
 
-    def _value(self, dataset, value):
+    def _wrap(self, record):
+        return Node(self, record) if record[2] == "object" else Values(self, record, cbor2.loads(record[6])["count"])
+
+    def _value(self, value):
         if "node_id" in value:
-            identity = value["node_id"]
-            return self._node_value(identity, self._index.record(identity))
+            return self._wrap(self._index.db.execute(_NODE + "WHERE id=?", (value["node_id"],)).fetchone())
         if value["kind"] == "null":
             return None
         if "value" not in value:
-            return NativeValue(self, dataset, value)
+            return RawValue(value["code"], value["raw"])
         result = value["value"]
-        if value.get("value_type", "").startswith("uint") and isinstance(result, str):
-            return int(result)
-        return result
-
-    def _array_value(self, dataset, row):
-        child, data = row[:2]
-        return self._node_value(child, row[2:]) if child is not None else self._value(dataset, cbor2.loads(data))
-
-    def _node_value(self, identity, record):
-        dataset, kind, _, _, _, data = record
-        return Node(self, identity, record=record) if kind == "object" else Values(self, identity, dataset, cbor2.loads(data)["count"])
+        return int(result) if isinstance(result, str) and value["value_type"].startswith("uint") else result
 
     def save(self, output):
-        """Preserve all source members and save authored SDK property changes."""
-        from .writer import ArchiveWriter
+        """Write a new .uspp with every original member intact plus the edits."""
         self._check()
-        if not self._edits:
-            return ArchiveWriter().rewrite(self.archive, output, cancel=self._cancel)
-        manifest = plain(self.archive.manifest)
-        manifest["authored_document"] = dict(version=1, edits=_EDITS_MEMBER)
-        edits = dict(version=1, nodes=self._edits)
-        encoded = cbor2.dumps(edits)
-        if len(encoded) > self.archive.policy.max_json_bytes:
-            fail("PROJECT_EDITS_LIMIT", "Authored properties exceed metadata byte policy", category="policy")
-        # Apply the reader's nesting limit before publishing authored metadata.
-        try:
-            cbor2.loads(encoded, max_depth=self.archive.policy.max_json_depth)
-        except cbor2.CBORDecodeError as error:
-            raise USPPError("PROJECT_EDITS_LIMIT", "Authored properties exceed metadata nesting policy", category="policy") from error
-        return ArchiveWriter().update_members(self.archive, output, {
-            "manifest.json": json.dumps(manifest, ensure_ascii=True, allow_nan=False).encode("ascii"),
-            _EDITS_MEMBER: encoded,
-        }, cancel=self._cancel)
+        if not self.edited:
+            return self.archive.write(output)
+        edits = cbor2.dumps(dict(version=1, nodes={node: changes for node, changes in self._edits.items() if changes}))
+        if len(edits) > self.archive.limits.max_json_bytes:
+            fail("EDITS_LIMIT", "Edits exceed the byte limit", category="policy")
+        self._decode_edits(edits)  # Never save what open() would refuse.
+        manifest = plain(self.archive.manifest) | dict(authored_document=dict(version=1, edits=_EDITS))
+        return self.archive.write(output, replace={"manifest.json": json.dumps(manifest).encode(), _EDITS: edits})
 
     def close(self):
         if not self._closed:
@@ -506,18 +404,12 @@ class Project:
             self._resources.close()
 
     def __enter__(self):
-        try:
-            self._check()
-        except BaseException:
-            self.close()
-            raise
         return self
 
-    def __exit__(self, *error):
+    def __exit__(self, *_):
         self.close()
 
 
-def _sample_block(positions, dimensions, pressures, tilts):
-    pressure = array('f', map(float, pressures)) if pressures and all(p is not None for p in pressures) else None
-    tilt = array('f', (float(number) for value in tilts for number in value)) if tilts and all(t is not None for t in tilts) else None
-    return SampleBlock(positions, dimensions, f"source_{dimensions}d", pressure, tilt)
+def _public_id(record):
+    _, dataset, kind, offset, occurrence, *_ = record
+    return f"{dataset}@{offset}:{kind}:{occurrence}"
