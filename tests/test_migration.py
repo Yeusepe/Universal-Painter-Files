@@ -125,6 +125,11 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(tree(written(migrate(obj("DataSourceText", resolutionOverride=override), dict(target_format="registry")))),
                          tree(obj("DataSourceText", resolutionOverride=override)))
 
+    def test_points_of_3d_strokes_keep_their_size_and_opacity(self):
+        point = obj("DataStroke3DKey", opacity=(1, struct.pack("<f", 0.25)), size=(1, struct.pack("<f", 0.5)))
+        for steps in (load("12.1", "12"), load("12.2", "12.1")):
+            self.assertEqual(tree(written(migrate(point, steps))), tree(point))
+
     def test_stencil_paint_becomes_projection_paint(self):
         matrix = struct.pack("<16f", *range(16))
         paint = written(migrate(obj("DataActionStencil", stencilMatrix=(14, matrix)), {}))

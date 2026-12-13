@@ -129,12 +129,6 @@ def _document(obj, step):
         obj.set("colorManagementWorkflow", 9, bytes(4))
 
 
-def _full_strength(obj, _step):
-    """3D strokes have always been converted this way. It loses the size and opacity of each point."""
-    for name in ("size", "opacity"):
-        obj.set(name, 1, struct.pack("<f", 1))
-
-
 def _resolution(obj, step):
     """Painter 10 and older keep the parts of a resolution override in the source itself."""
     field = obj.field("resolutionOverride")
@@ -172,7 +166,6 @@ def _baking(obj, step):
 
 
 SPECIAL = {"DataActionPaint": _paint, "DataActionStencil": _stencil, "DataDocument": _document, "BakingTweakList": _baking,
-           "DataStroke3DKey": _full_strength,
            "DataSourceText": _resolution, "DataSourceVectorial": _resolution}
 
 
