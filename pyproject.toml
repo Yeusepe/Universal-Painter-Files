@@ -16,10 +16,7 @@ dependencies = ["cbor2>=6.2.0.post2,<7"]
 images = ["lz4>=4.3,<5"]
 
 [project.scripts]
-uspp = "uspp.cli:main"
+uspp = "uspp.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
-[tool.setuptools.package-data]
-"uspp.codecs" = ["primitive_sizes.json"]

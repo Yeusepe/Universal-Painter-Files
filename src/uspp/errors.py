@@ -1,79 +1,42 @@
-"""Failures, operation limits and the budget that enforces them."""
-from dataclasses import asdict, dataclass, fields
-import time
-
-
-@dataclass(frozen=True)
-class Diagnostic:
-    code: str
-    message: str
-    severity: str = "error"
-    category: str = "invalid"
-    member: str | None = None
-    dataset: str | None = None
-    offset: int | None = None
-
-    def to_dict(self):
-        return asdict(self)
+"""What can go wrong, and how much work an untrusted file may cause."""
+from dataclasses import dataclass, fields
 
 
 class USPPError(Exception):
-    def __init__(self, code, message, **details):
-        self.diagnostic = Diagnostic(code, message, **details)
+    """A stable code, a readable message, and where it happened."""
+    def __init__(self, code, message, **where):
         super().__init__(message)
+        self.code, self.where = code, where
+
+    def to_dict(self):
+        return dict(code=self.code, message=str(self), **self.where)
+
+    @property
+    def stops(self):
+        """True when the caller's own limit or cancellation ended the work, not a fault in the file."""
+        return self.code in ("CANCELLED", "LIMIT")
 
 
-def fail(code, message, **details):
-    raise USPPError(code, message, **details)
+def fail(code, message, **where):
+    raise USPPError(code, message, **where)
+
+
+def check(cancel):
+    if cancel is not None and cancel.is_set():
+        fail("CANCELLED", "Operation cancelled")
 
 
 @dataclass(frozen=True)
 class Limits:
-    """Bounds for untrusted input. Lower them when opening files you do not control."""
-    max_archive_bytes: int = 64 * 1024**3
-    max_directory_bytes: int = 16 * 1024**2
-    max_entries: int = 100_000
-    max_member_bytes: int = 8 * 1024**3
-    max_total_bytes: int = 32 * 1024**3
-    max_read_bytes: int = 64 * 1024**2
-    max_json_bytes: int = 16 * 1024**2
+    max_total_bytes: int = 32 * 1024**3  # Everything in the archive, uncompressed.
+    max_read_bytes: int = 1024**3        # Any one payload held in memory.
+    max_json_bytes: int = 16 * 1024**2   # Any JSON document, saved edits, or the ZIP directory.
+    max_nodes: int = 20_000_000
     max_depth: int = 64
-    max_decode_bytes: int = 1024**3
-    max_nodes: int = 100_000_000
-    max_items: int = 10_000_000
-    max_string_bytes: int = 16 * 1024**2
-    max_types: int = 20_000
     max_pixels: int = 16_777_216
-    max_output_bytes: int = 64 * 1024**3
-    max_seconds: int = 3600
 
     def __post_init__(self):
         for field in fields(self):
             value = getattr(self, field.name)
-            if type(value) is not int or value <= 0:
-                raise ValueError(f"{field.name} must be a positive integer")
-        # Recursive parsing needs headroom under Python's stack limit.
-        if self.max_depth > 128:
-            raise ValueError("max_depth cannot exceed 128")
-
-
-class Budget:
-    """Time, cancellation and decode counters shared by one operation."""
-    def __init__(self, limits=None, cancel=None):
-        self.limits, self.cancel = limits or Limits(), cancel
-        self.deadline = time.monotonic() + self.limits.max_seconds
-        self.nodes = 0
-
-    def check(self):
-        if self.cancel is not None and self.cancel.is_set():
-            fail("CANCELLED", "Operation cancelled", category="cancelled")
-        if time.monotonic() > self.deadline:
-            fail("TIME_LIMIT", "Operation exceeded its time limit", category="policy")
-
-    def claim_node(self, depth):
-        self.check()
-        if depth > self.limits.max_depth:
-            fail("HBO_DEPTH_LIMIT", "HBO nesting exceeds the limit", category="policy")
-        if self.nodes >= self.limits.max_nodes:
-            fail("HBO_NODE_LIMIT", "HBO node count exceeds the limit", category="policy")
-        self.nodes += 1
+            if type(value) is not int or value <= 0 or field.name == "max_depth" and value > 128:
+                raise ValueError(f"{field.name} is out of range")

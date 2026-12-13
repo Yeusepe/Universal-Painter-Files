@@ -1,4 +1,5 @@
-"""Run the separate uspp_tool converter, which reads and writes Painter's own .spp files."""
+"""Runs uspp_tool, the separate program that reads and writes Painter's own .spp files."""
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 import os
@@ -10,139 +11,128 @@ import sys
 import tempfile
 import time
 from .archive import Archive
-from .codecs.hbo import decode_hbo, is_hbo
-from .errors import USPPError, fail
+from .errors import USPPError, check, fail
+from .hbo import MAGIC, Document
 
-# Text datasets the converter is allowed to rewrite during a downgrade.
-_REWRITTEN = ("projectsettings.ini", ".shader", ".spexp")
+WINDOWS = os.name == "nt"
 
 
 @dataclass(frozen=True)
-class ConversionPlan:
-    source_version: str
-    target_version: str
+class Plan:
+    """What a conversion would do. It can only run when blockers is empty."""
+    source: str
+    target: str
     direction: str
-    losses: tuple[str, ...]
-    blockers: tuple[str, ...]
+    losses: list
+    blockers: list
     lossy: bool
-
-    @property
-    def blocked(self):
-        return bool(self.blockers)
-
-
-def _stop(process):
-    if os.name == "nt":  # A packaged uspp_tool.exe runs its work in a child process.
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True)
-    else:
-        os.killpg(process.pid, signal.SIGKILL)
 
 
 class Converter:
-    """Point it at uspp_tool.exe, or at uspp_tool.py plus a Python that has its dependencies."""
-    def __init__(self, tool, *, python=None, timeout=3600):
-        self.tool, self.timeout = Path(tool).resolve(), timeout
-        self._command = [str(python or sys.executable), str(self.tool)] if self.tool.suffix == ".py" else [str(self.tool)]
+    """Takes uspp_tool.exe, or uspp_tool.py to run with this Python or the given one."""
+    def __init__(self, tool, *, python=sys.executable, timeout=3600):
+        self.timeout, tool = timeout, Path(tool).resolve()
+        self._command = [str(python), str(tool)] if tool.suffix == ".py" else [str(tool)]
 
     def _run(self, *arguments, cancel=None):
-        options = {} if os.name == "nt" else dict(start_new_session=True)
-        if os.name == "nt":
-            options["creationflags"] = subprocess.CREATE_NO_WINDOW
-        try:
-            process = subprocess.Popen([*self._command, *map(str, arguments)], stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
-                                       errors="replace", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                       env=os.environ | {"PYTHONIOENCODING": "utf-8"}, **options)
-        except OSError as error:
-            raise USPPError("CONVERTER_MISSING", f"Cannot run {self.tool}", category="missing_resource") from error
+        process = subprocess.Popen(
+            [*self._command, *map(str, arguments)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", env=os.environ | {"PYTHONIOENCODING": "utf-8"},
+            **dict(creationflags=subprocess.CREATE_NO_WINDOW) if WINDOWS else dict(start_new_session=True))
         deadline = time.monotonic() + self.timeout
         while True:
             try:
                 output, errors = process.communicate(timeout=0.1)
                 break
             except subprocess.TimeoutExpired:
-                cancelled = cancel is not None and cancel.is_set()
-                if cancelled or time.monotonic() > deadline:
-                    _stop(process)
+                try:
+                    check(cancel)
+                    if time.monotonic() > deadline:
+                        fail("LIMIT", "The conversion took too long")
+                except USPPError:
+                    if WINDOWS:  # uspp_tool.exe does its work in a child process.
+                        subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True)
+                    else:
+                        os.killpg(process.pid, signal.SIGKILL)
                     process.communicate()
-                    if cancelled:
-                        fail("CANCELLED", "Conversion cancelled", category="cancelled")
-                    fail("CONVERTER_TIMEOUT", "Conversion exceeded its time limit", category="policy")
+                    raise
         if process.returncode:
             lines = (errors.strip() or output.strip() or f"exit code {process.returncode}").splitlines()
             # A traceback names the cause; the last line may only say that the build failed.
             reasons = re.findall(r"^\w+(?:Error|Exception): (.+)$", errors, re.M) or lines
-            fail("CONVERTER_FAILED", f"uspp_tool failed: {reasons[-1]}", category="backend")
+            fail("CONVERTER_FAILED", f"uspp_tool failed: {reasons[-1]}")
         return output
 
-    def _new(self, output):
-        if Path(output).exists():
-            fail("OUTPUT_EXISTS", "Output already exists; choose a new destination", category="output")
-        return Path(output).absolute()
-
-    def pack(self, source, output, *, cancel=None):
-        """Turn a .spp into a .uspp."""
-        output = self._new(output)
-        self._run("pack", Path(source).resolve(), "-o", output, cancel=cancel)
-        return output
+    @contextmanager
+    def packed(self, source, cancel=None):
+        """The project as a .uspp file: itself, or a temporary one made from a .spp."""
+        if Path(source).suffix.lower() != ".spp":
+            yield Path(source).resolve()
+            return
+        with tempfile.TemporaryDirectory(prefix="uspp-") as directory:
+            path = Path(directory) / "project.uspp"
+            self._run("pack", Path(source).resolve(), "-o", path, cancel=cancel)
+            yield path
 
     def plan(self, source, target, *, cancel=None):
-        """Report what building a .uspp for a Painter version would lose or cannot do."""
-        with Archive.open(source, cancel=cancel) as archive:
-            blockers = [d.message for d in archive.validate(verify_hashes=True).diagnostics if d.severity == "error"]
-            if archive.manifest.get("authored_document") is not None:
-                blockers.append("The project has SDK edits, which cannot be written into a .spp yet.")
-        if blockers:
-            return ConversionPlan("", str(target), "", (), tuple(blockers), False)
-        try:
-            result = json.loads(self._run("plan", "--uspp", Path(source).resolve(), "--target", target, cancel=cancel))
-            if not result["supported"]:
-                blockers.append(f"No conversion path from {result['source_version']} to {result['target_version']}.")
-            blockers += [f"{e['dataset']}: {e['message']}" for e in result["migration_errors"]]
-            if result["missing_raster_fallbacks"]:
-                blockers.append(f"{len(result['missing_raster_fallbacks'])} required raster capture(s) are missing.")
-            return ConversionPlan(result["source_version"], result["target_version"], result["direction"],
-                                  tuple(result["lost_features"]), tuple(blockers), result["lossy"])
-        except (ValueError, KeyError, TypeError) as error:
-            raise USPPError("CONVERTER_PROTOCOL", "uspp_tool returned an unexpected plan", category="backend") from error
+        """Say what converting to a Painter version would lose, and what prevents it."""
+        with self.packed(source, cancel) as path:
+            with Archive(path, cancel=cancel) as archive:
+                blockers = [str(problem) for problem in archive.problems()]
+                if "authored_document" in archive.manifest:
+                    blockers.append("The project has SDK edits, which cannot be written into a .spp yet.")
+            if blockers:
+                return Plan("", target, "", [], blockers, False)
+            result = json.loads(self._run("plan", "--uspp", path, "--target", target, cancel=cancel))
+        if not result["supported"]:
+            blockers.append(f"No conversion path from {result['source_version']} to {result['target_version']}.")
+        blockers += [f"{error['dataset']}: {error['message']}" for error in result["migration_errors"]]
+        if missing := result["missing_raster_fallbacks"]:
+            blockers.append(f"{len(missing)} required raster capture(s) are missing.")
+        return Plan(result["source_version"], result["target_version"], result["direction"], result["lost_features"], blockers, result["lossy"])
 
-    def build(self, source, output, target, *, allow_lossy=False, cancel=None):
-        """Build a .spp from a .uspp, then check that untouched data survived. Returns the plan."""
-        output = self._new(output)
-        plan = self.plan(source, target, cancel=cancel)
-        if plan.blocked:
-            fail("CONVERSION_BLOCKED", " ".join(plan.blockers), category="unsupported")
-        if plan.lossy and not allow_lossy:
-            fail("LOSS_APPROVAL_REQUIRED", "This conversion loses data; review plan() and pass allow_lossy=True", category="unsupported")
-        with tempfile.TemporaryDirectory(prefix=".uspp-", dir=output.parent) as directory:
-            built, check = Path(directory) / output.name, Path(directory) / "check.uspp"
-            self._run("build", "--uspp", Path(source).resolve(), "--target", target, "-o", built, cancel=cancel)
-            self.pack(built, check, cancel=cancel)
-            self._verify(source, check, plan.direction == "downgrade", cancel)
-            self._new(output)
-            os.replace(built, output)
+    def convert(self, source, output, target=None, *, allow_lossy=False, cancel=None):
+        """Write a .uspp, or a .spp for a Painter version after checking that copied data survived."""
+        output = Path(output).absolute()
+
+        def check_new():
+            if output.exists():
+                fail("OUTPUT_EXISTS", "Output already exists; choose a new name", path=str(output))
+        check_new()
+        if output.suffix.lower() != ".uspp" and not target:
+            raise ValueError("Converting to a .spp needs a target Painter version")
+        with self.packed(source, cancel) as path, tempfile.TemporaryDirectory(prefix=".uspp-", dir=output.parent) as directory:
+            built, plan = Path(directory) / output.name, None
+            if output.suffix.lower() == ".uspp":
+                with Archive(path, cancel=cancel) as archive:
+                    archive.write(built)
+            else:
+                plan = self.plan(path, target, cancel=cancel)
+                if plan.blockers:
+                    fail("CONVERSION_BLOCKED", " ".join(plan.blockers))
+                if plan.lossy and not allow_lossy:
+                    fail("CONVERSION_LOSSY", "This conversion loses data; review the plan, then allow it")
+                self._run("build", "--uspp", path, "--target", target, "-o", built, cancel=cancel)
+                with self.packed(built, cancel) as rebuilt:
+                    self._compare(path, rebuilt, plan.direction == "downgrade", cancel)
+            check_new()  # The conversion may have taken a while.
+            built.rename(output)
         return plan
 
     @staticmethod
-    def _verify(source, check, downgrade, cancel):
-        with Archive.open(source, cancel=cancel) as before, Archive.open(check, cancel=cancel) as after:
-            for path, info in before.datasets.items():
-                if path not in after.datasets:
-                    if downgrade:  # Renamed or intentionally dropped by the profile.
-                        continue
-                    fail("BUILD_VERIFY", "The built project is missing a dataset", category="backend", dataset=path)
-                built = after.datasets[path].data_file
-                if before.digest(info.data_file) == after.digest(built):
+    def _compare(source, rebuilt, downgrade, cancel):
+        """A downgrade may drop datasets and rewrite objects and settings; nothing else may change."""
+        with Archive(source, cancel=cancel) as before, Archive(rebuilt, cancel=cancel) as after:
+            for path in before.datasets:
+                if path not in after.datasets and downgrade:
                     continue
-                raw = after.read_member(built)
-                if not downgrade or not (is_hbo(raw) or path.endswith(_REWRITTEN)):
-                    fail("BUILD_VERIFY", "The converter changed data it should have copied", category="backend", dataset=path)
-                if is_hbo(raw):
-                    decode_hbo(raw, visitor=lambda node: {"node_id": 0}, cancel=cancel)
-
-    def convert(self, source, output, target, *, allow_lossy=False, cancel=None):
-        """Convert a .spp or .uspp to a .spp for another Painter version."""
-        if Path(source).suffix.lower() != ".spp":
-            return self.build(source, output, target, allow_lossy=allow_lossy, cancel=cancel)
-        with tempfile.TemporaryDirectory(prefix="uspp-") as directory:
-            packed = self.pack(source, Path(directory) / "source.uspp", cancel=cancel)
-            return self.build(packed, output, target, allow_lossy=allow_lossy, cancel=cancel)
+                if path in after.datasets:
+                    if before.digest(before.member(path)) == after.digest(after.member(path)):
+                        continue
+                    raw = after.read_dataset(path)
+                    if downgrade and raw[:4] == MAGIC:
+                        Document(raw, path, cancel=cancel)
+                        continue
+                    if downgrade and path.endswith(("projectsettings.ini", ".shader", ".spexp")):
+                        continue
+                fail("CONVERTER_FAILED", "The converter changed data it should have copied", dataset=path)
