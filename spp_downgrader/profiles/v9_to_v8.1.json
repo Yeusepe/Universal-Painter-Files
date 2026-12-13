@@ -2,7 +2,6 @@
   "from": "9",
   "to": "8.1",
   "_comment": "AUTO-MAPPED from v9.0.0.spp vs v8.1.0.spp. Review TODO entries; edit freely (this file is the source of truth).",
-  "source_format": "inline",
   "target_format": "inline",
   "target_max_data_version": 70,
   "data_version_map": {

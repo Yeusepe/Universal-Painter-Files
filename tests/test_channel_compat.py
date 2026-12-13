@@ -1,127 +1,56 @@
-import io
-import struct
-import sys
 from pathlib import Path
+import sys
 import unittest
 
-
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "spp_downgrader" / "spp_extractor"))
+sys.path.insert(0, str(ROOT / "spp_downgrader"))
+from engine.channels import MASK, narrow_mask, widen_mask  # noqa: E402
+from engine.profile import load  # noqa: E402
+from test_hbo import obj, tree  # noqa: E402
+from test_migration import migrate  # noqa: E402
 
-from lib.hbo_reserializer import HBOSerializer, runtime  # noqa: E402
-from lib.migration_profile import load  # noqa: E402
+WIDE = 1 << 0 | 1 << 22 | 1 << 64 | 1 << 69
+NARROW = 1 << 0 | 1 << 22 | 1 << 14 | 1 << 19
 
 
-def serializer():
-    return HBOSerializer(struct.pack("<III", 0x1B7C2FDD, 1, 17))
-
-
-def primitive(code, value, size):
-    return ("primitive", code, int(value).to_bytes(size, "little"))
+def variant(kind, value, size):
+    """A Qt variant that holds a number."""
+    return bytes([0, 0, 0, kind, 0]) + value.to_bytes(size, "big")
 
 
 class ChannelCompatibilityTests(unittest.TestCase):
-    def setUp(self):
-        self.saved_runtime = {
-            name: getattr(runtime, name)
-            for name in (
-                "FIELD_VALUE_TRANSFORM",
-                "FIELD_RETYPE",
-                "FIELD_REKIND",
-                "FIELD_RENAME",
-                "PRIMITIVE_RETYPE",
-            )
-        }
-        runtime.FIELD_VALUE_TRANSFORM = {}
-        runtime.FIELD_RETYPE = {}
-        runtime.FIELD_REKIND = {}
-        runtime.FIELD_RENAME = {}
-        runtime.PRIMITIVE_RETYPE = {}
+    def test_masks_convert_both_ways(self):
+        self.assertEqual(narrow_mask(WIDE.to_bytes(16, "little")), NARROW.to_bytes(8, "little"))
+        self.assertEqual(widen_mask(NARROW), WIDE.to_bytes(16, "little"))
 
-    def tearDown(self):
-        for name, value in self.saved_runtime.items():
-            setattr(runtime, name, value)
+    def test_every_way_to_narrow_a_mask_keeps_the_user_channels(self):
+        for rules in (dict(primitive_retype={"22": 12}), dict(field_retype={"DataActionFancy.channelTypes": 12})):
+            field = migrate(obj("DataActionFancy", channelTypes=(22, WIDE)), rules).root.field("channelTypes")
+            self.assertEqual((field.code, field.number), (MASK, NARROW))
 
-    def test_custom_channel_enum_maps_to_legacy_user_bit(self):
-        runtime.FIELD_VALUE_TRANSFORM = {
-            "DataChannel.type": {
-                "op": "channel_enum_to_legacy_bitmask",
-                "code": 21,
-            }
-        }
-        fields = [("type", 9, primitive(9, 69, 4), False)]
+    def test_channel_numbers_become_masks(self):
+        rules = dict(field_value_transform={"DataChannel.type": {"op": "channel_enum_to_legacy_bitmask", "code": 21}})
+        field = migrate(obj("DataChannel", type=(9, 69)), rules).root.field("type")
+        self.assertEqual((field.code, field.number), (21, 1 << 19))
+        for source, expected in ((0, 1), (7, 1 << 7), (69, 1 << 19), (0xFFFFFFFF, 0)):
+            field = migrate(obj("SettingsSolo", channelType=(9, source)), load("12.1", "11")).root.field("channelType")
+            self.assertEqual((field.code, field.number), (12, expected))
 
-        out = serializer()._apply_field_xforms("DataChannel", fields)
+    def test_all_channels_stay_all_channels(self):
+        for code, size in ((12, 8), (22, 16)):
+            root = migrate(obj("DataActionFill", channelTypes=(code, 0x7FFFFF)), {}).root
+            self.assertEqual(root.field("channelTypes").value, b"\xff" * size)
 
-        self.assertEqual(out[0][1], 21)
-        self.assertEqual(int.from_bytes(out[0][2][2], "little"), 1 << 19)
-
-    def test_blanket_128_bit_mask_narrowing_preserves_custom_channels(self):
-        runtime.PRIMITIVE_RETYPE = {22: 12}
-        source_mask = (1 << 0) | (1 << 22) | (1 << 64) | (1 << 69)
-        root = ("DataActionFancy", [
-            ("channelTypes", 22, primitive(22, source_mask, 16), False),
-        ])
-
-        out = serializer()._narrow_primitives(root)
-
-        expected = (1 << 0) | (1 << 22) | (1 << 14) | (1 << 19)
-        self.assertEqual(out[1][0][1], 12)
-        self.assertEqual(int.from_bytes(out[1][0][2][2], "little"), expected)
-
-    def test_field_retype_uses_same_custom_channel_mapping(self):
-        runtime.FIELD_RETYPE = {"DataActionFill.channelTypes": 12}
-        source_mask = (1 << 7) | (1 << 65)
-        fields = [
-            ("channelTypes", 22, primitive(22, source_mask, 16), False),
-        ]
-
-        out = serializer()._apply_field_xforms("DataActionFill", fields)
-
-        self.assertEqual(out[0][1], 12)
-        self.assertEqual(int.from_bytes(out[0][2][2], "little"), (1 << 7) | (1 << 15))
-
-    def test_solo_channel_uses_enum_semantics_in_composed_1215_downgrade(self):
-        profile = load('v12.1_to_v11')
-        runtime.FIELD_VALUE_TRANSFORM = profile.field_value_transform
-        runtime.FIELD_RETYPE = profile.field_retype
-        for source, expected in [(0, 1), (7, 1 << 7), (69, 1 << 19), (0xFFFFFFFF, 0)]:
+    def test_export_presets_name_channels_by_mask(self):
+        for source, expected in ((0, 1), (13, 1 << 13), (64, 1 << 14), (65, 1 << 15), (74, 1 << 34), (77, 1 << 37)):
             with self.subTest(source=source):
-                fields = [('channelType', 9, primitive(9, source, 4), False)]
-                output = serializer()._apply_field_xforms('SettingsSolo', fields)
-                self.assertEqual(output[0][1], 12)
-                self.assertEqual(int.from_bytes(output[0][2][2], 'little'), expected)
-                self.assertEqual(serializer()._apply_field_xforms('SettingsSolo', output), output)
+                root = migrate(obj("DataExportChannel", mapId=variant(3, source, 4), mapIdType=(9, 1)), load("12.1", "10")).root
+                self.assertEqual(root.field("mapId").value, variant(5, expected, 8))
 
-    def test_export_channel_variants_use_legacy_masks(self):
-        runtime.FIELD_VALUE_TRANSFORM = load('v12.1_to_v10').field_value_transform
-        for source, expected in [(0, 1), (13, 1 << 13), (64, 1 << 14),
-                                 (65, 1 << 15), (74, 1 << 34), (77, 1 << 37)]:
-            with self.subTest(source=source):
-                raw = b'\x00\x00\x00\x03\x00' + source.to_bytes(4, 'big')
-                fields = [('mapId', 16, ('string', raw), False),
-                          ('mapIdType', 9, primitive(9, 1, 4), False)]
-                output = serializer()._apply_field_xforms('DataExportChannel', fields)
-                self.assertEqual(output[0][2][1], b'\x00\x00\x00\x05\x00' + expected.to_bytes(8, 'big'))
-                self.assertEqual(serializer()._apply_field_xforms('DataExportChannel', output), output)
-
-    def test_export_constants_named_maps_and_legacy_variants_stay_unchanged(self):
-        runtime.FIELD_VALUE_TRANSFORM = load('v12.1_to_v12').field_value_transform
-        for map_type, raw in [(0, b'\x00\x00\x00\x03\x00' + bytes(4)),
-                              (2, b'\x00\x00\x00\x0a\x00Normal_OpenGL'),
-                              (1, b'\x00\x00\x00\x05\x00' + (1 << 15).to_bytes(8, 'big'))]:
-            fields = [('mapId', 16, ('string', raw), False),
-                      ('mapIdType', 9, primitive(9, map_type, 4), False)]
-            self.assertEqual(serializer()._apply_field_xforms('DataExportChannel', fields), fields)
-
-    def test_binary_string_values_roundtrip_without_utf8_replacement(self):
-        raw = b'\x00\x00\x00\x05\x00' + (1 << 15).to_bytes(8, 'big')
-        stream = io.BytesIO()
-        serializer()._write_reg_value(stream, 16, ('string', raw), {}, 0)
-        stream.seek(0)
-        self.assertEqual(serializer()._parse_v11_value(stream, 16, []), ('string', raw))
-        with self.assertRaisesRegex(ValueError, 'Unexpected EOF'):
-            serializer()._parse_v11_value(io.BytesIO(struct.pack('<I', 10) + b'x'), 16, [])
+    def test_other_exported_maps_stay_unchanged(self):
+        for kind, value in ((0, variant(3, 0, 4)), (2, b"\0\0\0\x0a\0Normal_OpenGL"), (1, variant(5, 1 << 15, 8))):
+            root = obj("DataExportChannel", mapId=value, mapIdType=(9, kind))
+            self.assertEqual(tree(migrate(root, load("12.1", "12")).root), tree(root))
 
 
 if __name__ == "__main__":

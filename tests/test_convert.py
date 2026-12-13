@@ -1,114 +1,79 @@
-import argparse
+"""The command line that the plugin and the SDK run."""
+import json
 import os
-import sys
-import unittest
 from pathlib import Path
-from unittest import mock
+import subprocess
+import sys
+import tempfile
+import unittest
 
+import h5py
+import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "spp_downgrader"))
-
-import uspp_tool  # noqa: E402
-
-
-def make_args(**overrides):
-    defaults = dict(
-        input="in.spp",
-        target="9",
-        output="out.spp",
-        raster_capture_dir=None,
-        raster_budget_mb=None,
-        keep_uspp=None,
-        verbose=False,
-    )
-    defaults.update(overrides)
-    return argparse.Namespace(**defaults)
+from engine import settings  # noqa: E402
+from test_project_versions import settings_bytes  # noqa: E402
 
 
-class ConvertTests(unittest.TestCase):
-    def test_pack_then_build_in_order_with_temp_uspp(self):
-        calls = []
+class CommandLineTests(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.source, self.archive = self.base / "any name.spp", self.base / "project.uspp"
+        with h5py.File(self.source, "w") as file:
+            file.create_dataset(settings.DATASET, data=np.frombuffer(settings_bytes(), "u1"))
 
-        def fake_pack(ns):
-            calls.append(("pack", ns))
-            Path(ns.output).write_bytes(b"uspp")
-            return 0
+    def run_tool(self, *arguments, code=0, **environment):
+        result = subprocess.run([sys.executable, str(ROOT / "spp_downgrader/uspp_tool.py"), *map(str, arguments)],
+                                env=os.environ | {"PYTHONIOENCODING": "utf-8"} | environment, capture_output=True, encoding="utf-8")
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result
 
-        def fake_build(ns):
-            calls.append(("build", ns))
-            return 0
+    def saved_version(self, path):
+        with h5py.File(path) as file:
+            return tuple(settings.read_version(file[settings.DATASET][()].tobytes()).values())
 
-        with mock.patch.object(uspp_tool, "cmd_pack", side_effect=fake_pack), \
-             mock.patch.object(uspp_tool, "cmd_build", side_effect=fake_build):
-            rc = uspp_tool.cmd_convert(make_args(
-                raster_capture_dir="caps", raster_budget_mb=64, verbose=True))
+    def test_pack_info_plan_and_build(self):
+        self.assertIn("packed ->", self.run_tool("pack", self.source, "-o", self.archive).stdout)
+        info = json.loads(self.run_tool("info", "--uspp", self.archive).stdout)
+        self.assertEqual((info["created_version"], info["source_revision"]), ("12.1", "12.1.5"))
+        self.assertEqual(info["supported_versions"], ["12.1", "12", "11", "10", "9", "8.1"])
+        plan = json.loads(self.run_tool("plan", "--uspp", self.archive, "--target", "11.1").stdout)
+        self.assertEqual((plan["direction"], plan["supported"], plan["blocked"]), ("downgrade", True, False))
+        for target, version in (("12.1.0", (12, 1, 5)), ("13", (12, 1, 5)), ("12", (12, 0, 0)), ("11.1", (11, 0, 0)), ("8.3", (8, 1, 0))):
+            with self.subTest(target=target):
+                output = self.base / f"{target}.spp"
+                self.assertIn("built ->", self.run_tool("build", "--uspp", self.archive, "--target", target, "-o", output).stdout)
+                self.assertEqual(self.saved_version(output), version)
+        self.assertEqual(self.saved_version(self.source), (12, 1, 5))
 
-        self.assertEqual(rc, 0)
-        self.assertEqual([c[0] for c in calls], ["pack", "build"])
-        pack_ns, build_ns = calls[0][1], calls[1][1]
-        self.assertEqual(pack_ns.input, "in.spp")
-        self.assertEqual(pack_ns.raster_capture_dir, "caps")
-        self.assertEqual(pack_ns.raster_budget_mb, 64)
-        self.assertTrue(pack_ns.verbose)
-        self.assertTrue(pack_ns.output.endswith(".uspp"))
-        self.assertEqual(build_ns.uspp, pack_ns.output)
-        self.assertEqual(build_ns.target, "9")
-        self.assertEqual(build_ns.output, "out.spp")
+    def test_convert_keeps_the_archive_only_when_asked(self):
+        output, kept = self.base / "new.spp", self.base / "kept.uspp"
+        self.run_tool("convert", self.source, "--target", "9", "-o", output)
+        self.assertEqual(self.saved_version(output), (9, 0, 0))
+        self.assertEqual(sorted(path.name for path in self.base.iterdir()), ["any name.spp", "new.spp"])
+        self.run_tool("convert", self.source, "--target", "9", "-o", output, "--keep-uspp", kept)
+        self.assertTrue(kept.exists())
 
-    def test_temp_uspp_deleted_on_success(self):
-        seen = []
+    def test_problems_have_their_own_exit_codes(self):
+        self.run_tool("pack", self.source, "-o", self.archive)
+        output = self.base / "no.spp"
+        self.assertIn("no conversion path", self.run_tool("build", "--uspp", self.archive, "--target", "7", "-o", output, code=3).stderr)
+        with h5py.File(self.source, "w"):
+            pass
+        self.assertIn("created_version", self.run_tool("convert", self.source, "--target", "9", "-o", output, code=2).stderr)
+        self.assertIn("ValueError: ", self.run_tool("convert", self.source, "--target", "9", "-o", self.source, code=1).stderr)
+        self.assertFalse(output.exists())
 
-        with mock.patch.object(uspp_tool, "cmd_pack", return_value=0), \
-             mock.patch.object(uspp_tool, "cmd_build",
-                               side_effect=lambda ns: seen.append(ns.uspp) or 0):
-            rc = uspp_tool.cmd_convert(make_args())
+    def test_progress_is_printed_on_request(self):
+        for environment, shown in (({}, False), ({"USPP_PROGRESS": "1"}, True)):
+            result = self.run_tool("convert", self.source, "--target", "9", "-o", self.base / "new.spp", **environment)
+            self.assertEqual("__USPP_PROGRESS__\t" in result.stdout + result.stderr, shown)
 
-        self.assertEqual(rc, 0)
-        self.assertEqual(len(seen), 1)
-        self.assertFalse(os.path.exists(seen[0]))
-
-    def test_temp_uspp_deleted_on_pack_failure(self):
-        seen = []
-
-        def fake_pack(ns):
-            seen.append(ns.output)
-            return 1
-
-        with mock.patch.object(uspp_tool, "cmd_pack", side_effect=fake_pack), \
-             mock.patch.object(uspp_tool, "cmd_build") as build:
-            rc = uspp_tool.cmd_convert(make_args())
-
-        self.assertEqual(rc, 1)
-        build.assert_not_called()
-        self.assertFalse(os.path.exists(seen[0]))
-
-    def test_build_return_code_propagated(self):
-        with mock.patch.object(uspp_tool, "cmd_pack", return_value=0), \
-             mock.patch.object(uspp_tool, "cmd_build", return_value=3):
-            rc = uspp_tool.cmd_convert(make_args())
-
-        self.assertEqual(rc, 3)
-
-    def test_keep_uspp_used_as_intermediate_and_not_deleted(self):
-        keep = Path(ROOT / "tests" / "_tmp_keep.uspp")
-        try:
-            calls = []
-
-            def fake_pack(ns):
-                calls.append(ns.output)
-                Path(ns.output).write_bytes(b"uspp")
-                return 0
-
-            with mock.patch.object(uspp_tool, "cmd_pack", side_effect=fake_pack), \
-                 mock.patch.object(uspp_tool, "cmd_build", return_value=0):
-                rc = uspp_tool.cmd_convert(make_args(keep_uspp=str(keep)))
-
-            self.assertEqual(rc, 0)
-            self.assertEqual(calls, [str(keep)])
-            self.assertTrue(keep.exists())
-        finally:
-            keep.unlink(missing_ok=True)
+    def test_raster_plan_lists_every_older_version(self):
+        plan = json.loads(self.run_tool("raster-plan", self.source).stdout)
+        self.assertEqual((plan["source_version"], plan["targets"]), ("12.1", ["12", "11", "10", "9", "8.1"]))
+        self.assertEqual((plan["requests"], plan["warnings"]), ([], []))
 
 
 if __name__ == "__main__":

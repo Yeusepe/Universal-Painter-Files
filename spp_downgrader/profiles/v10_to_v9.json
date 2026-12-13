@@ -2,7 +2,6 @@
   "from": "10",
   "to": "9",
   "_comment": "AUTO-MAPPED from v10.0.0.spp vs v9.0.0.spp. Review TODO entries; edit freely (this file is the source of truth).",
-  "source_format": "inline",
   "target_format": "inline",
   "target_max_data_version": 78,
   "data_version_map": {

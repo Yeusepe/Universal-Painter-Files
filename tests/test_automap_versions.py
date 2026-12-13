@@ -1,281 +1,127 @@
-"""Mapper evidence and saved revisions use the actual conversion contracts."""
-import argparse
+"""The developer tool that maps the differences between two Painter versions."""
 import contextlib
-import importlib.util
 import io
+import json
 from pathlib import Path
-import tempfile
+import struct
 import sys
+import tempfile
 import unittest
 from unittest import mock
-import struct
 
 import h5py
 import numpy as np
-from sdk.hbo_fixtures import InlineFixture, RegistryFixture
-
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'spp_downgrader/debug'))
-SPEC = importlib.util.spec_from_file_location(
-    "uspp_automap", ROOT / "spp_downgrader" / "debug" / "automap.py"
-)
-automap = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(automap)
+sys.path[:0] = [str(ROOT / "spp_downgrader"), str(ROOT / "spp_downgrader/debug")]
+import automap  # noqa: E402
+from engine import hbo, settings  # noqa: E402
+from engine.profile import Profile, Step  # noqa: E402
+from test_hbo import obj  # noqa: E402
+from test_project_versions import settings_bytes  # noqa: E402
 
 
-class AutomapVersionTests(unittest.TestCase):
-    def test_mapping_decisions_include_the_actual_target_proposal(self):
-        first = dict(kind='FIELD_RENAME', action='field_rename', confidence='MEDIUM',
-                     src_type='Type', field_name='old', tgt_field='first', src_fieldset=['old', 'value'])
-        second = dict(first, tgt_field='second')
-        store = automap.DS.record({}, first, 'field_rename',
-                                 dict(type='Type', **{'from': 'old', 'to': 'first'}),
-                                 'test', '2026-11-06')
-        self.assertIsNotNone(automap.DS.resolve(store, first))
-        self.assertIsNone(automap.DS.resolve(store, second))
-        self.assertEqual(automap.DS.signature(first), automap.DS.signature(
-            dict(first, path='another/array/42', src_fieldset=['value', 'old'])))
-        for key, value in (('to_code', 12), ('to_kind', 'object'), ('op', 'enum_to_bitmask'),
-                           ('mapping', {'old': 'other'})):
-            self.assertNotEqual(automap.DS.signature(first), automap.DS.signature(dict(first, **{key: value})))
+class AutomapTests(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
 
-    def test_confidence_and_saved_keep_precede_all_conversion_dispatch(self):
-        proposals = [
-            dict(action='type_rename', tgt_type='Other'),
-            dict(action='blacklist_type'),
-            dict(action='field_retype', from_code=5, to_code=9),
-            dict(action='field_rekind', to_kind='object'),
-            dict(action='field_value_transform', op='enum_to_bitmask', to_code=21),
-        ]
-        for proposal in proposals:
-            diff = dict(kind='test', src_type='Type', field_name='value', **proposal)
-            for confidence in ('HIGH', 'MEDIUM', 'LOW'):
-                with self.subTest(action=diff['action'], confidence=confidence):
-                    diff['confidence'] = confidence
-                    store = automap.DS.record({}, diff, 'keep', None, 'test', '2026-11-06')
-                    with mock.patch.object(automap, '_commit') as commit, \
-                            mock.patch.object(automap, '_prompt') as prompt:
-                        automap._apply(diff, {}, store, argparse.Namespace(non_interactive=False), '', [])
-                    commit.assert_not_called()
-                    prompt.assert_not_called()
-                    todos = []
-                    with mock.patch.object(automap, '_commit') as commit:
-                        automap._apply(diff, {}, {}, argparse.Namespace(non_interactive=True), '', todos)
-                    self.assertEqual(commit.call_count, int(confidence == 'HIGH'))
-                    self.assertEqual(len(todos), int(confidence != 'HIGH'))
+    def project(self, name, *roots, version=None, **streams):
+        with h5py.File(self.base / name, "w") as file:
+            for index, root in enumerate(roots):
+                streams[f"stream{index}"] = hbo.write(root, True, 91)
+            if version:
+                streams[settings.DATASET] = settings_bytes(saved=version)
+            for path, data in streams.items():
+                file.create_dataset(path, data=np.frombuffer(data, "u1"))
+        return self.base / name
 
-    def test_uncertain_retype_requires_a_decision_and_confirmation_is_reused(self):
-        src = ('Type', [('value', ('primitive', 5, struct.pack('<I', 1)))])
-        tgt = ('Type', [('value', ('primitive', 9, struct.pack('<I', 7)))])
-        diff = next(d for d in automap.D.diff(src, tgt) if d['action'] == 'field_retype')
-        self.assertEqual(diff['confidence'], 'MEDIUM')
-        profile, store = {'field_retype': {}}, {}
-        with mock.patch.object(automap, '_prompt', return_value=('field_retype', 9)) as prompt:
-            automap._apply(diff, profile, store, argparse.Namespace(non_interactive=False), '', [])
-        prompt.assert_called_once()
-        self.assertEqual(profile['field_retype'], {'Type.value': 9})
-        profile['field_retype'].clear()
-        automap._apply(diff, profile, store, argparse.Namespace(non_interactive=True), '', [])
-        self.assertEqual(profile['field_retype'], {'Type.value': 9})
+    def compare(self, source, target, *known):
+        return list(automap.compare(source, target, known))
 
-    def test_unpaired_primitive_changes_do_not_gain_high_confidence(self):
-        source = ('Root', [('old', ('object', ('Type', [
-            ('value', ('primitive', 5, struct.pack('<I', 1)))])))])
-        target = ('Root', [('new', ('object', ('Type', [
-            ('value', ('primitive', 9, struct.pack('<I', 7)))])))])
-        difference = next(d for d in automap.D.diff(source, target) if d['action'] == 'field_retype')
-        self.assertEqual(difference['confidence'], 'MEDIUM')
+    def test_the_saved_version_counts_more_than_the_file_name(self):
+        self.project("v8.1.spp", version=(12, 1, 5))
+        self.project("Butterfly.spp", version=(11, 1, 0))
+        self.assertEqual(automap.saved_version(self.base / "v8.1.spp"), "12.1.5")
+        self.assertEqual([(label, path.name) for label, path in automap.references(self.base)],
+                         [("11.1", "Butterfly.spp"), ("12.1", "v8.1.spp")])
 
-    def test_dry_run_writes_neither_primitives_nor_directories(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            table = root / 'primitive_sizes.json'
-            table.write_text('{"registry":{"9":4}}', encoding='utf-8')
-            before = table.read_bytes()
-            with mock.patch.object(automap, 'DEF_PROFILES', str(root)), \
-                    mock.patch.object(sys, 'argv', ['automap', '--dry-run', '--register-primitive', '77=4']), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                automap.main()
-            self.assertEqual(table.read_bytes(), before)
-            args = argparse.Namespace(out_profiles=str(root / 'profiles'), out_schema=str(root / 'schema'),
-                                      overwrite=True, dry_run=True)
-            with mock.patch.object(automap.DS, 'save') as save, contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(automap.write_outputs({}, {}, '12.1', '12', {}, args), [])
-            save.assert_not_called()
-            self.assertFalse((root / 'profiles').exists())
-            self.assertFalse((root / 'schema').exists())
+    def test_the_newest_patch_stands_for_its_version(self):
+        for name in ("v12.1.0.spp", "v12.1.4.spp", "v12.1.10.spp", "v12.0.0.spp", "v9.0.0.spp", "v8.1.0.spp"):
+            (self.base / name).touch()
+        self.assertEqual([(label, path.name) for label, path in automap.references(self.base)],
+                         [("8.1", "v8.1.0.spp"), ("9", "v9.0.0.spp"), ("12", "v12.0.0.spp"), ("12.1", "v12.1.10.spp")])
+        with self.assertRaisesRegex(ValueError, "Patch releases share a profile"):
+            automap.map_pair(self.base / "v12.1.4.spp", self.base / "v12.1.0.spp", self.base, ask=False)
 
-    def test_all_target_observations_reach_output_without_sample_defaults(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            source, target = root / 'source.spp', root / 'target.spp'
-            values = [('Type', [('first', 10, b'\x01'), ('last', 10, b'\x00')]),
-                      ('Type', [('first', 10, b'\x01'), ('second', 5, struct.pack('<I', 12345)),
-                                ('last', 10, b'\x00')])]
-            for path in (source, target):
-                with h5py.File(path, 'w') as native:
-                    for index, node in enumerate(values):
-                        native.create_dataset(f'stream{index}', data=np.frombuffer(RegistryFixture().build(node), dtype='u1'))
-            args = argparse.Namespace(vfrom='12.1', vto='12', print_diffs=False, non_interactive=True,
-                                      out_profiles=str(root / 'profiles'), out_schema=str(root / 'schema'),
-                                      overwrite=True, dry_run=False)
-            args_schema = root / 'schema'
-            args_schema.mkdir()
-            old_defaults = args_schema / 'v12_defaults.json'
-            old_defaults.write_text('{"keep":"existing reviewed file"}', encoding='utf-8')
-            before = old_defaults.read_bytes()
-            with mock.patch.object(automap.DS, 'load', return_value={}), \
-                    mock.patch.object(automap.DS, 'save'), contextlib.redirect_stdout(io.StringIO()):
-                automap.run_pair(str(source), str(target), args, '')
-            import json
-            schema = json.loads((args_schema / 'v12_schema.json').read_text())
-            self.assertEqual(schema['Type'], ['first', 'second', 'last'])
-            profile = json.loads((root / 'profiles/v12.1_to_v12.json').read_text())
-            self.assertNotIn('defaults_file', profile)
-            self.assertNotIn('defaults', profile)
-            self.assertEqual(old_defaults.read_bytes(), before)
+    def test_changes_are_certain_only_when_the_values_prove_them(self):
+        def both(source, target):
+            return self.compare(obj("Type", value=source), obj("Type", value=target))
+        self.assertEqual(both((5, 7), (9, 7)), [("field_retype", "Type.value", 9, True)])
+        self.assertEqual(both((5, 1), (9, 7)), [("field_retype", "Type.value", 9, False)])
+        self.assertEqual(both((9, 7), (21, 1 << 7)), [("field_value_transform", "Type.value", {"op": "channel_enum_to_legacy_bitmask", "code": 21}, True)])
+        self.assertEqual(both([obj("A")], obj("A")), [("field_rekind", "Type.value", "object", True)])
+        apart = self.compare(obj("Root", old=obj("Type", value=(5, 7))), obj("Root", new=obj("Type", value=(9, 7))))
+        self.assertIn(("field_retype", "Type.value", 9, False), apart)
 
-    def test_conflicting_target_order_does_not_partly_merge_observations(self):
-        schema = {'Type': ['a', 'b']}
-        with self.assertRaisesRegex(ValueError, 'Conflicting observed member order for Type'):
-            automap._merge_schema(schema, {'Other': ['new'], 'Type': ['b', 'a']})
-        self.assertEqual(schema, {'Type': ['a', 'b']})
+    def test_renames_need_the_same_fields_or_values(self):
+        self.assertEqual(self.compare(obj("Old", a=True, b=1), obj("New", a=True, b=1)), [("type_rename", "Old", "New", True)])
+        self.assertEqual(self.compare(obj("R", x=obj("Old", a=True)), obj("R", x=obj("Other", b=True))), [("blacklist", "Old", None, True)])
+        self.assertEqual(self.compare(obj("R", old="name"), obj("R", new="name")), [("field_rename", "R.old", "new", False)])
+        self.assertEqual(self.compare(obj("R", old=(9, 0)), obj("R", new=(9, 0)), "R"), [])
 
-    def test_failed_schema_sample_contributes_no_members_orders_or_version(self):
-        import build_profile
-        import extract_v10_schema
-        saved_members, saved_orders = build_profile.members, build_profile.order_samples
-        self.addCleanup(setattr, build_profile, 'members', saved_members)
-        self.addCleanup(setattr, build_profile, 'order_samples', saved_orders)
-        import collections
-        build_profile.members = collections.defaultdict(lambda: collections.defaultdict(collections.Counter))
-        build_profile.order_samples = collections.defaultdict(list)
-        valid = InlineFixture().build(('Type', [('value', 5, struct.pack('<I', 12345))]))
-        invalid = InlineFixture().build(('Bad', [('partial', 10, b'\x01'), ('unknown', 77, b'')]))
-        for raw in (invalid, valid[:-1]):
-            with self.assertRaises(automap.H.UnknownPrimitive if raw == invalid else ValueError):
-                build_profile.parse(raw)
-            self.assertEqual(dict(build_profile.members), {})
-            self.assertEqual(dict(build_profile.order_samples), {})
-        with tempfile.TemporaryDirectory() as td:
-            native = Path(td) / 'sample.spp'
-            with h5py.File(native, 'w') as f:
-                f.create_dataset('bad', data=np.frombuffer(invalid, dtype='u1'))
-                f.create_dataset('good', data=np.frombuffer(valid, dtype='u1'))
-            versions = {}
-            self.assertEqual(build_profile.process(native, versions), 1)
-            self.assertEqual(set(versions), {'good'})
-            self.assertEqual(set(build_profile.members), {'Type'})
-            self.assertEqual(build_profile.members['Type']['value'][5], 1)
-            self.assertIs(extract_v10_schema.parse, build_profile.parse)
+    def test_answers_are_asked_once_and_reused(self):
+        proposal, decisions = ("field_rename", "Type.old", "first", False), {}
+        for answer, entry in (("a", ["field_rename", "Type.old", "first"]), ("d", ["blacklist", "Type.old", None]),
+                              ("other", ["field_rename", "Type.old", "other"]), ("s", None)):
+            decisions = {}
+            with mock.patch("builtins.input", return_value=answer) as asked:
+                self.assertEqual(automap.decide(proposal, decisions, True), entry)
+                self.assertEqual(automap.decide(proposal, json.loads(json.dumps(decisions)), True), entry)
+            asked.assert_called_once()
+        self.assertIsInstance(automap.decide(proposal, {}, False), str)
+        self.assertIsInstance(automap.decide(("field_rename", "Type.old", "second", False), decisions, False), str)
+        decisions = {}
+        automap.decide(proposal, decisions, False)
+        self.assertEqual(decisions, {})
 
-    def test_undecoded_target_cannot_generate_destructive_rules(self):
-        bad = InlineFixture().build(('Type', [('value', 77, b'')]))
-        args = argparse.Namespace(print_diffs=False, non_interactive=True)
-        def streams(path):
-            return [('bad', bad, (automap.H.MAGIC, 0, 81))] if path == 'target' else []
-        with mock.patch.object(automap.H, 'iter_hbo_streams', side_effect=streams), \
-                mock.patch.object(automap, '_apply') as apply:
-            with self.assertRaisesRegex(ValueError, 'undecoded target stream bad'):
-                automap.map_pair('source', 'target', '12.1', '12', args, '')
-        apply.assert_not_called()
+    def test_a_mapping_writes_everything_seen_in_the_target(self):
+        first, last = obj("Type", first=True, last=False), obj("Type", first=True, second=(5, 12345), last=False)
+        source, target = self.project("12.1.spp", first, last), self.project("12.0.spp", first, last)
+        self.assertEqual(automap.map_pair(source, target, self.base, ask=False), [])
+        self.assertEqual(json.loads((self.base / "v12_schema.json").read_text()), {"Type": ["first", "second", "last"]})
+        profile = json.loads((self.base / "v12.1_to_v12.json").read_text())
+        self.assertEqual((profile["target_format"], profile["target_max_data_version"], profile["blacklist"]), ("registry", 91, []))
+        self.assertNotIn("defaults", profile)
 
-    def test_verification_requires_an_actual_matching_stream(self):
-        from lib.hbo_reserializer import HBOSerializer, runtime
-        from lib.migration_profile import MigrationProfile
-        saved = {name: value for name, value in vars(runtime).items() if name.isupper()}
-        profile = MigrationProfile(dict(target_format='registry', target_max_data_version=17), str(ROOT))
-        raw = RegistryFixture().build(('Type', [('value', 10, b'\x01')]))
-        raw = raw[:8] + struct.pack('<I', 17) + raw[12:]
-        for source_name, target_name, expected in (('source', 'target', False), ('shared', 'shared', True)):
-            with tempfile.TemporaryDirectory() as td, mock.patch.multiple(runtime, **saved):
-                runtime.bind(profile)
-                source, target = Path(td) / 'hi.spp', Path(td) / 'lo.spp'
-                for path, name in ((source, source_name), (target, target_name)):
-                    with h5py.File(path, 'w') as f:
-                        f.create_dataset(name, data=np.frombuffer(raw, dtype='u1'))
-                output = io.StringIO()
-                with mock.patch.object(automap, 'corpus_references', return_value=[('12', str(target)), ('12.1', str(source))]), \
-                        mock.patch.object(automap, '_reload_with_profile', return_value=(argparse.Namespace(HBOSerializer=HBOSerializer), profile)), \
-                        contextlib.redirect_stdout(output):
-                    self.assertEqual(automap.cmd_verify(td, argparse.Namespace()), expected)
-                self.assertIn(f'compared_streams={int(expected)}', output.getvalue())
-        with mock.patch.object(automap, 'corpus_references', return_value=[('12', 'lo'), ('12.1', 'hi')]), \
-                mock.patch.object(automap, '_reload_with_profile', return_value=(None, profile)), \
-                mock.patch.object(automap.H, 'iter_hbo_streams', return_value=[]), \
-                contextlib.redirect_stdout(io.StringIO()) as output:
-            self.assertFalse(automap.cmd_verify('', argparse.Namespace()))
-        self.assertIn('compared_streams=0', output.getvalue())
+    def test_contradicting_field_orders_stop(self):
+        self.assertEqual(automap.field_order([("a", "c"), ("a", "b", "c")]), ["a", "b", "c"])
+        with self.assertRaisesRegex(ValueError, "contradicting orders"):
+            automap.field_order([("a", "b"), ("b", "a")])
 
-    def test_unresolved_difference_is_reported_without_crashing_noninteractive_mapping(self):
-        difference = dict(kind='TYPE', action='ambiguous', confidence='LOW', src_type='NewType')
-        todos = []
-        with mock.patch.object(automap.DS, 'resolve', return_value=None):
-            automap._apply(difference, {}, {}, argparse.Namespace(non_interactive=True),
-                           '2026-10-14', todos)
-        self.assertEqual(len(todos), 1)
-        self.assertIn('needs review', todos[0])
+    def test_an_unreadable_target_writes_nothing(self):
+        broken = hbo.write(obj("Type", value=(77, b"")), False, 81)
+        source, target = self.project("12.1.spp", obj("Type")), self.project("12.0.spp", bad=broken)
+        with self.assertRaisesRegex(ValueError, "bad of .* must be readable"):
+            automap.map_pair(source, target, self.base / "out", ask=False)
+        self.assertFalse((self.base / "out").exists())
 
-    def test_saved_revision_overrides_misleading_filename_and_corpus_accepts_any_name(self):
-        with tempfile.TemporaryDirectory() as td:
-            for filename, version in [('v8.1.spp', (12, 1, 5)), ('Butterfly.spp', (11, 1, 0))]:
-                records = []
-                for key, value in zip(('major', 'minor', 'patch'), version):
-                    name = f'versionAtLastSave/{key}'.encode('utf-16-be')
-                    records.append(struct.pack('>I', len(name)) + name + b'\x00\x00\x00\x02\x00'
-                                   + struct.pack('>I', value))
-                with h5py.File(Path(td) / filename, 'w') as f:
-                    f.create_dataset('projectsettings.ini', data=np.frombuffer(
-                        struct.pack('>I', len(records)) + b''.join(records), dtype='u1'))
-            self.assertEqual(automap.parse_version(Path(td) / 'v8.1.spp'), '12.1.5')
-            self.assertEqual([(label, Path(path).name) for label, path in automap.corpus_references(td)],
-                             [('11.1', 'Butterfly.spp'), ('12.1', 'v8.1.spp')])
+    def test_verification_compares_real_streams(self):
+        steps = Profile([Step(dict(target_format="registry", target_max_data_version=91, schema={"Type": ["kept"]}))])
+        source = self.project("12.1.spp", obj("Type", kept=True, new=True))
+        with mock.patch.object(automap, "load", return_value=steps):
+            self.assertEqual(automap.verify(source, self.project("12.0.spp", obj("Type", kept=True))), (1, []))
+            self.assertEqual(automap.verify(source, self.project("12.0.spp", obj("Type", other=True))),
+                             (1, ["stream0: Type.kept is extra", "stream0: Type.other is missing"]))
+            self.assertEqual(automap.verify(source, self.project("12.0.spp", elsewhere=hbo.write(obj("Type"), True, 91))), (0, []))
 
-    def test_corpus_selects_newest_patch_numerically_without_a_patch_edge(self):
-        with tempfile.TemporaryDirectory() as td:
-            for name in ("v12.1.0.spp", "v12.1.4.spp", "v12.1.10.spp",
-                         "v12.0.0.spp", "v9.0.0.spp", "v8.1.0.spp"):
-                (Path(td) / name).touch()
-            refs = automap.corpus_references(td)
-            self.assertEqual(
-                [(label, Path(path).name) for label, path in refs],
-                [("8.1", "v8.1.0.spp"), ("9", "v9.0.0.spp"),
-                 ("12", "v12.0.0.spp"), ("12.1", "v12.1.10.spp")],
-            )
-            self.assertTrue((Path(td) / "v12.1.0.spp").exists())
-
-    def test_1214_replaces_1210_as_reference_for_existing_profile(self):
-        with tempfile.TemporaryDirectory() as td:
-            for name in ("v12.0.0.spp", "v12.1.0.spp", "v12.1.4.spp"):
-                (Path(td) / name).touch()
-            refs = automap.corpus_references(td)
-            self.assertEqual([label for label, _ in refs], ["12", "12.1"])
-            self.assertEqual(Path(refs[-1][1]).name, "v12.1.4.spp")
-
-    def test_explicit_patch_pair_uses_runtime_format_labels(self):
-        args = argparse.Namespace(vfrom=None, vto=None)
-        summary = dict(applied=0, asked=0, todos=0, decode_fails=[])
-        with mock.patch.object(automap, "map_pair", return_value=({}, {}, [], summary, {})) as mapper, \
-             mock.patch.object(automap.H, "iter_hbo_streams", return_value=[]), \
-             mock.patch.object(automap, "write_outputs", return_value=[]), \
-             contextlib.redirect_stdout(io.StringIO()):
-            automap.run_pair("v12.1.4.spp", "v12.0.0.spp", args, "2026-09-07")
-        self.assertEqual(mapper.call_args.args[2:4], ("12.1", "12"))
-
-    def test_same_format_pair_cannot_write_self_downgrade_profile(self):
-        args = argparse.Namespace(vfrom="12.1.4", vto="12.1.0")
-        with mock.patch.object(automap, "map_pair") as mapper:
-            with self.assertRaisesRegex(ValueError, "Patch releases share a profile"):
-                automap.run_pair("new.spp", "old.spp", args, "2026-09-07")
-        mapper.assert_not_called()
-
-    def test_empty_or_single_format_corpus_cannot_report_success(self):
-        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
-            self.assertFalse(automap.cmd_verify(td, argparse.Namespace()))
-            (Path(td) / "v12.1.0.spp").touch()
-            (Path(td) / "v12.1.4.spp").touch()
-            self.assertFalse(automap.cmd_verify(td, argparse.Namespace()))
+    def test_a_folder_with_one_version_is_no_success(self):
+        for name in ("v12.1.0.spp", "v12.1.4.spp"):
+            (self.base / name).touch()
+        with mock.patch.object(sys, "argv", ["automap", "--corpus", str(self.base), "--verify"]), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stopped:
+            automap.main()
+        self.assertTrue(stopped.exception.code)
 
 
 if __name__ == "__main__":

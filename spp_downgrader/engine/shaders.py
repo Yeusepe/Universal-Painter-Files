@@ -1,9 +1,5 @@
-"""Legacy shader fallback, authored against Painter's public shader API.
-
-This uses the target's built-in libraries; no Adobe shader source is bundled.
-"""
+"""Makes shaders of newer Painter versions work in Painter 10 and older."""
 import re
-
 
 OPENPBR_LOSS = (
     "OpenPBR shaders will use a legacy metal/rough fallback. Base color, metallic, "
@@ -11,19 +7,41 @@ OPENPBR_LOSS = (
     "OpenPBR-specific shading and appearance controls are lost."
 )
 
+# Functions of Painter 11's shader library, written with the behaviour of Painter 10.
+STUBS = {"usesSSSScatteringColorChannel": "bool usesSSSScatteringColorChannel() { return false; }"}
 
-def uses_openpbr(raw):
+
+def is_shader(dataset):
+    return dataset.endswith(".shader") and "/.alg_meta/" not in dataset
+
+
+def uses_openpbr(data):
+    source = re.sub(rb"/\*.*?\*/|//[^\r\n]*", b"", data.removeprefix(b"\xef\xbb\xbf"), flags=re.S)
+    return re.search(rb"^\s*import\s+lib-openpbr-[\w-]+\.glsl\b", source, re.M) is not None
+
+
+def convert(data):
+    """The shader for Painter 10, or None when it needs no change."""
+    if uses_openpbr(data):
+        print("Warning: " + OPENPBR_LOSS)
+        return LEGACY_OPENPBR
     try:
-        source = raw.decode('utf-8-sig')
+        text = data.decode("utf-8")
     except UnicodeDecodeError:
-        return False
-    source = re.sub(r'/\*.*?\*/|//[^\r\n]*', '', source, flags=re.S)
-    return bool(re.search(r'^\s*import\s+lib-openpbr-[\w-]+\.glsl\b', source, re.M))
+        return None
+    stubs = [stub for name, stub in STUBS.items() if f"{name}(" in text and not re.search(rf"\b(bool|void|float) {name}", text)]
+    if not stubs:
+        return None
+    lines = text.split("\n")
+    after_imports = max((at + 1 for at, line in enumerate(lines) if line.strip().startswith("import ")), default=0)
+    lines[after_imports:after_imports] = [
+        "", "//- v10 downgrade compatibility stubs (injected by SPP downgrader)", *stubs, ""]
+    return "\n".join(lines).encode()
 
 
-# Keep the OpenPBR opacity/culling parameter names so saved per-shader values
-# still control the fallback. Newer material lobes have no legacy equivalent.
-LEGACY_OPENPBR_SHADER = b'''// Universal SPP legacy metal/rough fallback
+# Written from Painter's public shader API. It uses the target's own libraries and holds no Adobe source.
+# The names of the opacity and culling parameters are kept, so the values saved in the project still apply.
+LEGACY_OPENPBR = b'''// Universal SPP legacy metal/rough fallback
 import lib-pbr.glsl
 import lib-pom.glsl
 import lib-utils.glsl

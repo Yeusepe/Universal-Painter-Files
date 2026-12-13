@@ -1,532 +1,305 @@
 #!/usr/bin/env python3
-"""automap - automatically map the differences between two .spp versions into a
-migration profile, asking the user (and learning) only when it can't infer.
+"""Works out how to convert between two Painter versions from one project that was saved in both.
 
-The version-difference knowledge for a downgrade step used to be hand-authored from
-compatibility testing. Given the SAME project saved in two adjacent versions, this
-derives it: it decodes every HBO stream in both files, diffs the object trees (lib/hbo_diff),
-auto-applies high-confidence inferences (type renames, dropped types, dataset/version
-maps, schema), and for ambiguous ones asks once and persists the answer
-(lib/decisions_store) so re-runs never re-ask.
+  python debug/automap.py NEWER.spp OLDER.spp        write the profile and schema for this step
+  python debug/automap.py --corpus FOLDER            do that for every pair of neighbouring versions
+  python debug/automap.py --corpus FOLDER --verify   convert each project, compare with the real older one
 
-Usage:
-  python debug/automap.py SRC.spp TGT.spp [--from V --to V] [options]
-  python debug/automap.py --corpus DIR [options]          # all adjacent pairs
-
-Options:
-  --non-interactive     never prompt; unresolved diffs become TODO entries
-  --overwrite           replace an existing profile/schema (default: skip + report)
-  --out-profiles DIR    where to write v{from}_to_v{to}.json  (default: profiles/)
-  --out-schema DIR      where to write v{to}_schema.json      (default: spp_extractor/lib/)
-  --register-primitive CODE=SIZE   add a primitive size to profiles/primitive_sizes.json
-  --print-diffs         dump the full classified diff list
-  --dry-run             compute + print, write nothing
-  --today YYYY-MM-DD    date stamped into decisions (default: 1970-01-01 placeholder)
+Changes that the files prove go straight into the profile. The others are asked once, and the answers
+are kept in profiles/decisions/. With --non-interactive they are only listed.
 """
-import sys
-import os
-import re
-import json
-import glob
 import argparse
-from graphlib import TopologicalSorter, CycleError
+from collections import defaultdict
+from graphlib import CycleError, TopologicalSorter
+import json
+from pathlib import Path
+import re
+import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "spp_extractor"))
+import h5py
 
-from lib import hbo_decode as H
-from lib import hbo_diff as D
-from lib import decisions_store as DS
+sys.path.insert(0, str(Path(__file__).parents[1]))
+from engine import hbo, settings  # noqa: E402
+from engine.migrate import Migration  # noqa: E402
+from engine.profile import DATA, load, version_key, version_label  # noqa: E402
 
-ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
-DEF_PROFILES = os.path.join(ROOT, "profiles")
-DEF_SCHEMA = os.path.join(ROOT, "spp_extractor", "lib")
+RULES = ("type_rename", "field_rename", "field_retype", "field_rekind", "field_value_transform",
+         "baking_tweak_rename", "baking_baker_id_rename")
 
 
-# --------------------------------------------------------------- version handling
+# Reading projects
 
-def parse_version(path):
-    """Prefer the saved revision inside the project; fall back to a reference filename."""
-    import h5py
-    from spp_extractor import _parse_project_settings, _painter_version
+def streams(path):
+    """The object streams of a project, by dataset name."""
+    found = {}
+
+    def visit(name, item):
+        if isinstance(item, h5py.Dataset) and item.shape and hbo.is_hbo(item[:4].tobytes()):
+            found[name] = item[()].tobytes()
+    with h5py.File(path) as file:
+        file.visititems(visit)
+    return found
+
+
+def saved_version(path):
+    """The version that saved a project. Its file name only counts when the project does not say."""
     try:
-        with h5py.File(path, 'r') as f:
-            version = (_painter_version(_parse_project_settings(bytes(f['projectsettings.ini'][()])))
-                       if 'projectsettings.ini' in f else None)
+        with h5py.File(path) as file:
+            version = settings.read_version(file[settings.DATASET][()].tobytes()) if settings.DATASET in file else None
     except OSError:
         version = None
     if version:
-        parts = [version.get(k, 0) for k in ('major', 'minor', 'patch')]
-        while len(parts) > 1 and parts[-1] == 0:
-            parts.pop()
-        return '.'.join(str(p) for p in parts)
-    m = re.search(r"v?(\d+)(?:\.(\d+))?(?:\.(\d+))?", os.path.basename(path))
-    if not m:
-        return None
-    parts = [int(x) for x in m.groups() if x is not None]
-    while len(parts) > 1 and parts[-1] == 0:
-        parts.pop()
-    return ".".join(str(p) for p in parts)
+        return ".".join(map(str, version.values()))
+    match = re.search(r"\d+(\.\d+){0,2}", Path(path).name)
+    if not match:
+        raise ValueError(f"Cannot tell which version saved {path}")
+    return match[0]
 
 
-def vkey(label):
-    return tuple(int(x) for x in label.split("."))
+def references(folder):
+    """The project of each version, oldest version first. The newest patch stands for its version."""
+    newest = {}
+    for path in sorted(Path(folder).glob("*.spp")):
+        version = saved_version(path)
+        label = version_label(version)
+        if label not in newest or version_key(version) > version_key(newest[label][0]):
+            newest[label] = version, path
+    return [(label, newest[label][1]) for label in sorted(newest, key=version_key)]
 
 
-def profile_version(revision):
-    """Match the converter's major/minor format labels; patches share a profile."""
-    parts = list(vkey(revision)[:2])
-    while len(parts) > 1 and parts[-1] == 0:
-        parts.pop()
-    return ".".join(str(p) for p in parts)
+# Comparing them
 
-
-def corpus_references(corpus):
-    """Use the newest saved patch for each format, retaining older files on disk.
-
-    A corpus containing both v12.1.0.spp and v12.1.4.spp must test 12.1.4 -> 12,
-    not invent a 12.1.4 -> 12.1 downgrade that the converter never performs.
-    """
-    latest = {}
-    for path in sorted(glob.glob(os.path.join(corpus, "*.spp"))):
-        revision = parse_version(path)
-        if revision is None:
-            raise ValueError(f"Cannot read a version from corpus file: {path}")
-        label = profile_version(revision)
-        if label not in latest or vkey(revision) > vkey(latest[label][0]):
-            latest[label] = (revision, path)
-    return [(label, latest[label][1]) for label in sorted(latest, key=vkey)]
-
-
-def print_corpus(labels):
-    print("corpus:", [f"{label} ({os.path.basename(path)})" for label, path in labels])
-
-
-# --------------------------------------------------------------- schema / versions
-
-def _canonical_order(samples):
+def field_order(samples):
+    """One order that agrees with all the orders in which the fields were seen."""
     order = TopologicalSorter()
-    for fields in samples:
-        for index, name in enumerate(fields):
-            order.add(name, *fields[index - 1:index])
+    for names in samples:
+        for at, name in enumerate(names):
+            order.add(name, *names[max(0, at - 1):at])
     try:
         return list(order.static_order())
-    except CycleError as exc:
-        raise ValueError("observed field orders contradict each other") from exc
+    except CycleError:
+        raise ValueError(f"The fields {', '.join(sorted(set().union(*samples)))} were seen in contradicting orders") from None
 
 
-def derive_schema(node):
-    """Collect observed target member order, without inventing migration defaults."""
-    samples = {}
-
-    def walk(n, depth=0):
-        if n is None:
-            return
-        if depth > D.MAX_DEPTH:
-            raise ValueError("Schema observation exceeds maximum depth")
-        name, fields = n
-        if fields is None:
-            return
-        samples.setdefault(name, []).append(tuple(fn for fn, _ in fields))
-        for _, value in fields:
-            if value[0] == "object":
-                walk(value[1], depth + 1)
-            elif value[0] == "array":
-                for item in value[1]:
-                    if item[0] == "object":
-                        walk(item[1], depth + 1)
-    walk(node)
-    return {name: _canonical_order(orders) for name, orders in samples.items()}
+def schema_of(roots):
+    samples = defaultdict(dict)
+    for root in roots:
+        for obj in hbo.walk(root):
+            samples[obj.type][tuple(field.name for field in obj.fields)] = True
+    return {type: field_order(orders) for type, orders in sorted(samples.items())}
 
 
-def _merge_schema(schema, observed):
-    merged = {}
-    for name, fields in observed.items():
-        try:
-            merged[name] = _canonical_order((schema.get(name, ()), fields))
-        except ValueError as exc:
-            raise ValueError(f"Conflicting observed member order for {name}: {exc}") from exc
-    schema.update(merged)
+def _shape(code, value):
+    """A value that can be compared, starting with what kind it is."""
+    if value is None or isinstance(value, hbo.Object):
+        return ("object", value and (value.type, sorted((field.name, _shape(field.code, field.value)) for field in value.fields)))
+    if isinstance(value, list):
+        return ("array", [_shape(item.code, item.value) if isinstance(item, hbo.Field) else _shape(18, item) for item in value])
+    return ("text" if code == hbo.STRING else "plain", value)
 
 
-def derive_dataset_renames(src_names, tgt_names):
-    """Pair a src-only dataset with a tgt-only one after stripping trailing digits
-    from the basename stem (v11 'iraysettings2.ini' -> v10 'iraysettings.ini')."""
-    src_only = sorted(set(src_names) - set(tgt_names))
-    tgt_only = set(tgt_names) - set(src_names)
-    out = {}
-    for s in src_only:
-        d, base = os.path.split(s)
-        stem, ext = os.path.splitext(base)
-        cand = os.path.join(d, re.sub(r"\d+$", "", stem) + ext).replace("\\", "/")
-        if cand in tgt_only:
-            out[s] = cand
-    return out
+def _observe(root):
+    """{type: {field: ([value], {code})}}"""
+    types = {}
+    for obj in hbo.walk(root):
+        fields = types.setdefault(obj.type, {})
+        for field in obj.fields:
+            values, codes = fields.setdefault(field.name, ([], set()))
+            values.append(_shape(field.code, field.value))
+            codes.add(field.code)
+    return types
 
 
-# --------------------------------------------------------------- core mapping
-
-def map_pair(src_spp, tgt_spp, from_v, to_v, args, today):
-    sstreams = {n: r for n, r, h in H.iter_hbo_streams(src_spp)}
-    tstreams = {n: (r, h) for n, r, h in H.iter_hbo_streams(tgt_spp)}
-
-    # schema + versions from target (decode target streams once)
-    schema, version_map, tgt_format, target_nodes = {}, {}, "inline", {}
-    for name, (raw, hdr) in tstreams.items():
-        version_map[name] = hdr[2]
-        try:
-            node, fmt, _ = H.decode(raw, name)
-            tgt_format = fmt
-            observed = derive_schema(node)
-        except Exception as e:
-            raise ValueError(f"Cannot infer destructive rules from an undecoded target stream {name}: {e}") from e
-        _merge_schema(schema, observed)
-        target_nodes[name] = node
-    tgt_types = set(schema)
-
-    # diff every shared dataset
-    diffs, src_format, decode_fails = [], "registry", []
-    for name in sorted(set(sstreams) & set(target_nodes)):
-        try:
-            snode, src_format, _ = H.decode(sstreams[name], name)
-            tnode = target_nodes[name]
-        except H.UnknownPrimitive as e:
-            decode_fails.append(f"{name}: unknown primitive {e.code} (register with --register-primitive {e.code}=SIZE)")
-            continue
-        except Exception as e:
-            decode_fails.append(f"{name}: {e}")
-            continue
-        diffs += D.diff(snode, tnode, tgt_types)
-
-    if args.print_diffs:
-        for d in diffs:
-            print("   ", {k: v for k, v in d.items() if k in ("action", "confidence", "src_type", "field_name", "tgt_type", "tgt_field", "mapping")})
-
-    # assemble profile, applying confidence + learning
-    store = DS.load(from_v, to_v)
-    prof = {
-        "from": from_v, "to": to_v,
-        "_comment": f"AUTO-MAPPED from {os.path.basename(src_spp)} vs {os.path.basename(tgt_spp)}. "
-                    "Review TODO entries; edit freely (this file is the source of truth).",
-        "source_format": src_format, "target_format": tgt_format,
-        "target_max_data_version": max(version_map.values()) if version_map else 0,
-        "data_version_map": dict(sorted(version_map.items())),
-        "dataset_renames": derive_dataset_renames(sstreams.keys(), tstreams.keys()),
-        "blacklist": [], "type_rename": {}, "field_rename": {}, "field_retype": {}, "field_rekind": {},
-        "field_value_transform": {},
-        "baking_tweak_rename": {}, "baking_baker_id_rename": {},
-        "schema_file": f"v{to_v}_schema.json",
-    }
-    todos, asked, applied = [], 0, 0
-    seen = set()
-    for d in diffs:
-        key = DS.signature(d)
-        if key in seen:
-            continue
-        seen.add(key)
-        res = _apply(d, prof, store, args, today, todos)
-        if res == "asked":
-            asked += 1
-        elif res == "applied":
-            applied += 1
-
-    summary = {"pair": f"v{from_v}->v{to_v}", "applied": applied, "asked": asked,
-               "todos": len(todos), "decode_fails": decode_fails}
-    return prof, store, todos, summary, schema
+def _pairs(old, new, found):
+    """{(type, field): [(value, value)]} of the plain values at the same place in both projects."""
+    for field in old.fields:
+        other = new.field(field.name)
+        if other and isinstance(field.value, bytes) and isinstance(other.value, bytes):
+            found[old.type, field.name].append((field.number, other.number))
+        elif other and (field.code in hbo.ARRAYS) == (other.code in hbo.ARRAYS):
+            for one, two in zip(field.objects, other.objects):
+                _pairs(one, two, found)
+    return found
 
 
-def _apply(d, prof, store, args, today, todos):
-    """Route one classified diff into the profile per confidence + learned decisions."""
-    # An explicit decision wins, including when the current inference is HIGH.
-    stored = DS.resolve(store, d)
-    if stored is not None and stored["action"] not in ("todo", "skip", "keep"):
-        return _commit(d, prof, stored["action"], stored.get("value"))
-    if stored is not None and stored["action"] in ("skip", "keep"):
-        return None                       # user previously declined this one
-
-    if d["action"] == "noop_projection":
-        return None  # schema projection already drops it
-
-    inferred = _infer(d)
-    if d["confidence"] == "HIGH" and inferred:
-        return _commit(d, prof, *inferred)
-    if args.non_interactive:
-        todos.append(_todo_text(d, inferred))
-        return None
-
-    choice = _prompt(d, inferred)
-    DS.record(store, d, choice[0], choice[1], "interactive", today)
-    if choice[0] in ("skip", "keep"):
-        return "asked"
-    _commit(d, prof, *choice)
-    return "asked"
-
-
-def _infer(d):
-    """Best-guess (action, value) for a MEDIUM/LOW diff, or None."""
-    act = d["action"]
-    if act == "type_rename":
-        return ("rename", d["tgt_type"])
-    if act == "blacklist_type":
-        return ("drop", d["src_type"])
-    if act == "field_retype":
-        return (act, d["to_code"])
-    if act == "field_rekind":
-        return (act, d["to_kind"])
-    if act == "field_value_transform":
-        return (act, {"op": d["op"], "code": d["to_code"]})
-    if act == "field_rename":
-        return ("field_rename", {"type": d["src_type"], "from": d["field_name"], "to": d["tgt_field"]})
-    if act == "blacklist_field":
-        return ("drop", f"{d['src_type']}.{d['field_name']}")
-    if act == "baker_rename":
-        return ("baker_rename", d["mapping"])
-    if act == "tweak_rename":
-        return ("tweak_rename", d["mapping"])
-    return None
+def compare(source, target, target_types=()):
+    """Yields (rule, key, value, sure): the entries of a profile that turn source into target."""
+    old, new, pairs = _observe(source), _observe(target), _pairs(source, target, defaultdict(list))
+    gone, appeared = sorted(old.keys() - new.keys()), new.keys() - old.keys()
+    for type in gone:
+        twins = sorted(name for name in appeared if new[name].keys() == old[type].keys())
+        if len(twins) == 1:
+            appeared.discard(twins[0])
+            yield "type_rename", type, twins[0], True
+        elif twins:
+            yield "type_rename", type, twins, False
+        elif type not in target_types:
+            yield "blacklist", type, None, True
+    for type in sorted(old.keys() & new.keys()):
+        unmatched = new[type].keys() - old[type].keys()
+        for name in sorted(old[type].keys() - new[type].keys()):  # The schema drops these when they have no twin.
+            values = old[type][name][0]
+            telling = any(value[1] and (isinstance(value[1], (list, tuple)) or any(value[1])) for value in values)
+            twins = [other for other in unmatched if telling and new[type][other][0] == values]
+            if len(twins) == 1:
+                unmatched.discard(twins[0])
+                yield "field_rename", f"{type}.{name}", twins[0], False
+            elif type not in target_types:
+                yield "blacklist", f"{type}.{name}", None, False
+        for name in sorted(old[type].keys() & new[type].keys()):
+            yield from _compare_field(type, name, old[type][name], new[type][name], pairs[type, name])
 
 
-def _commit(d, prof, action, value):
-    if action == "field_rename" and value:
-        prof["field_rename"][f"{value['type']}.{value['from']}"] = value["to"]
-    elif action == "drop" and value:
-        if value not in prof["blacklist"]:
-            prof["blacklist"].append(value)
-    elif action == "baker_rename" and value:
-        prof["baking_baker_id_rename"].update(value)
-    elif action == "tweak_rename" and value:
-        prof["baking_tweak_rename"].update(value)
-    elif action == "rename" and value:           # generic type rename from a stored decision
-        prof["type_rename"][d["src_type"]] = value
-    elif action in ("field_retype", "field_rekind", "field_value_transform") and value is not None:
-        prof[action][f"{d['src_type']}.{d['field_name']}"] = value
+def _compare_field(type, name, old, new, pairs):
+    key, (old_values, old_codes), (new_values, new_codes) = f"{type}.{name}", old, new
+    old_kind, new_kind = old_values[0][0], new_values[0][0]
+    if old_kind == new_kind == "plain" and len(old_codes) == len(new_codes) == 1 and old_codes != new_codes:
+        code = next(iter(new_codes))
+        if pairs and all(before < 64 and after == 1 << before for before, after in pairs):
+            yield "field_value_transform", key, {"op": "channel_enum_to_legacy_bitmask", "code": code}, True
+        else:
+            yield "field_retype", key, code, bool(pairs) and all(before == after for before, after in pairs)
+    elif {old_kind, new_kind} == {"object", "array"}:
+        yield "field_rekind", key, new_kind, True
+    elif old_kind == new_kind == "text" and name in ("bakerId", "identifier") and len(old_values) == len(new_values):
+        gone = {value for _, value in old_values} - {value for _, value in new_values}
+        came = {value for _, value in new_values} - {value for _, value in old_values}
+        renames = {(before.decode(), after.decode()) for (_, before), (_, after) in zip(old_values, new_values)
+                   if before in gone and after in came}
+        if renames and len(dict(renames)) == len(renames):
+            rule = "baking_baker_id_rename" if name == "bakerId" else "baking_tweak_rename"
+            yield rule, None, dict(sorted(renames)), False
+
+
+# Writing a profile
+
+def enter(profile, rule, key, value):
+    if rule == "blacklist":
+        profile[rule] = sorted({*profile[rule], key})
+    elif key is None:
+        profile[rule] |= value
     else:
-        return None
-    return "applied"
+        profile[rule][key] = value
 
 
-def _todo_text(d, inferred):
-    base = DS._describe(d)
-    return f"{base}  [inferred: {inferred[0]}={inferred[1]}]" if inferred else f"{base}  [needs review]"
+def decide(proposal, decisions, ask):
+    """The entry to make, None for no entry, or the proposal's text when nobody decided."""
+    rule, key, value, sure = proposal
+    text = f"{rule} {key or ''} -> {json.dumps(value, sort_keys=True)}"
+    if text not in decisions:
+        if sure:
+            return rule, key, value
+        if not ask:
+            return text
+        print(f"\n  {text}")
+        answer = input("  [a]ccept, [d]rop it, [s]kip, or the name to use: ").strip()
+        if answer in ("", "s"):
+            decisions[text] = None
+        elif answer == "a":
+            decisions[text] = [rule, key, value]
+        elif answer == "d":
+            decisions[text] = ["blacklist", key, None]
+        else:
+            decisions[text] = ["field_rename" if "." in (key or "") else "type_rename", key, answer]
+    return decisions[text]
 
 
-def _prompt(d, inferred):
-    print("\n  ? " + DS._describe(d) + f"   (confidence {d['confidence']})")
-    if inferred:
-        print(f"      inferred: {inferred[0]} -> {inferred[1]}")
-    print("      [a]ccept inferred  [d]rop  [k]eep/skip  [c]ustom rename target")
-    try:
-        ans = input("      > ").strip().lower()
-    except EOFError:
-        ans = "k"
-    if ans == "a" and inferred:
-        return inferred
-    if ans == "d":
-        return ("drop", f"{d['src_type']}.{d['field_name']}" if d.get("field_name") else d["src_type"])
-    if ans == "c":
-        tgt = input("        rename target: ").strip()
-        return ("rename", tgt) if not d.get("field_name") else ("field_rename", {"type": d["src_type"], "from": d["field_name"], "to": tgt})
-    return ("skip", None)
-
-
-# --------------------------------------------------------------- output
-
-def write_outputs(prof, store, from_v, to_v, schema, args):
-    prof_dir = args.out_profiles or DEF_PROFILES
-    schema_dir = args.out_schema or DEF_SCHEMA
-    if not args.dry_run:
-        os.makedirs(prof_dir, exist_ok=True)
-        os.makedirs(schema_dir, exist_ok=True)
-    prof_path = os.path.join(prof_dir, f"v{from_v}_to_v{to_v}.json")
-    schema_path = os.path.join(schema_dir, f"v{to_v}_schema.json")
-
-    wrote = []
-    for path, data in [(schema_path, schema), (prof_path, prof)]:
-        if os.path.exists(path) and not args.overwrite:
-            print(f"  = exists, not overwriting (use --overwrite): {path}", file=sys.stderr)
+def map_pair(newer, older, folder, *, ask):
+    """Write the profile, schema and decisions for one step. Returns what is still open."""
+    source, target = version_label(saved_version(newer)), version_label(saved_version(older))
+    if version_key(source) <= version_key(target):
+        raise ValueError(f"{newer} must come from a newer version than {older}. Patch releases share a profile.")
+    raw, wanted = streams(newer), {}
+    for name, data in streams(older).items():
+        try:
+            wanted[name] = hbo.read(data)
+        except ValueError as problem:
+            raise ValueError(f"The stream {name} of {older} must be readable, or its types would count as gone: {problem}") from None
+    schema = schema_of(root for root, _, _ in wanted.values())
+    renames = {}
+    for name in raw.keys() - wanted.keys():
+        if (plain := re.sub(r"\d+(?=\.\w+$)", "", name)) in wanted.keys() - raw.keys():
+            renames[name] = plain
+    profile = {
+        "from": source, "to": target,
+        "_comment": f"Mapped by automap.py from {Path(newer).name} and {Path(older).name}. "
+                    f"Put changes in v{source}_to_v{target}.overrides.json.",
+        "target_format": "registry" if any(registry for _, registry, _ in wanted.values()) else "inline",
+        "target_max_data_version": max((version for _, _, version in wanted.values()), default=0),
+        "data_version_map": {name: version for name, (_, _, version) in sorted(wanted.items())},
+        "dataset_renames": renames, "blacklist": [], **{rule: {} for rule in RULES},
+        "schema_file": f"v{target}_schema.json",
+    }
+    path = Path(folder, "decisions", f"v{source}_to_v{target}.json")
+    decisions, still_open = json.loads(path.read_text("utf-8")) if path.exists() else {}, []
+    for name in sorted(raw.keys() & wanted.keys()):
+        try:
+            root = hbo.read(raw[name])[0]
+        except ValueError as problem:
+            still_open.append(f"cannot read {name}: {problem}")
             continue
-        if args.dry_run:
-            print(f"  (dry-run) would write {path}", file=sys.stderr)
+        for proposal in compare(root, wanted[name][0], schema):
+            entry = decide(proposal, decisions, ask)
+            if isinstance(entry, str):
+                still_open.append(entry)
+            elif entry:
+                enter(profile, *entry)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for path, value in ((path, decisions), (Path(folder, f"v{source}_to_v{target}.json"), profile),
+                        (Path(folder, profile["schema_file"]), schema)):
+        path.write_text(json.dumps(value, indent=1) + "\n", "utf-8")
+    return sorted(set(still_open))
+
+
+def verify(newer, older):
+    """Convert the newer project. Returns how many streams were compared, and what differs from the older one."""
+    steps = load(version_label(saved_version(newer)), version_label(saved_version(older)))
+    native, compared, problems = streams(older), 0, []
+    for name, data in streams(newer).items():
+        twin = steps.dataset(name)
+        if twin not in native:
             continue
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2 if path == prof_path else 1, sort_keys=(path == schema_path))
-        wrote.append(path)
-    if not args.dry_run:
-        DS.save(from_v, to_v, store)
-    return wrote
-
-
-def run_pair(src, tgt, args, today):
-    source_revision = args.vfrom or parse_version(src)
-    target_revision = args.vto or parse_version(tgt)
-    if source_revision is None or target_revision is None:
-        raise ValueError('Could not detect saved versions; supply --from and --to.')
-    fv = profile_version(source_revision)
-    tv = profile_version(target_revision)
-    if vkey(fv) <= vkey(tv):
-        raise ValueError(
-            "Mapping requires a newer major/minor source format. Patch releases "
-            "share a profile; compare the newest patch with an older major/minor reference."
-        )
-    print(f"\n=== mapping v{fv} (src {os.path.basename(src)}) -> v{tv} (tgt {os.path.basename(tgt)}) ===")
-    prof, store, todos, summary, schema = map_pair(src, tgt, fv, tv, args, today)
-    wrote = write_outputs(prof, store, fv, tv, schema, args)
-    print(f"  applied={summary['applied']} asked={summary['asked']} todos={summary['todos']} "
-          f"decode_fails={len(summary['decode_fails'])} wrote={len(wrote)}")
-    for t in todos:
-        print(f"    TODO: {t}")
-    for e in summary["decode_fails"]:
-        print(f"    DECODE-FAIL: {e}", file=sys.stderr)
-    return summary
-
-
-def _reload_with_profile(name):
-    """Reload the engine with a specific profile active (profiles bind at import)."""
-    import importlib
-    os.environ["SPP_PROFILE"] = name
-    from lib import migration_profile, hbo_reserializer
-    importlib.reload(migration_profile)
-    importlib.reload(hbo_reserializer)
-    return hbo_reserializer, migration_profile.ACTIVE
-
-
-def cmd_verify(corpus, args):
-    """Parity oracle: for each adjacent pair, downgrade the higher file and assert the
-    result has no foreign types, no unknown primitives, matching versions, and every
-    field conforms to the native lower file's schema. Ground truth = the native lower
-    file (same content). No Painter needed."""
-    labels = corpus_references(corpus)
-    if len(labels) < 2:
-        print("Verification requires at least two distinct major/minor reference versions.")
-        return False
-    allpass = True
-    print_corpus(labels)
-    for (lo_l, lo_f), (hi_l, hi_f) in zip(labels, labels[1:]):
-        pname = f"v{hi_l}_to_v{lo_l}"
-        R, prof = _reload_with_profile(pname)
-        nat = {n: (r, h) for n, r, h in H.iter_hbo_streams(lo_f)}
-        src = {n: r for n, r, h in H.iter_hbo_streams(hi_f)}
-        foreign, extra, missing, decfail, dvmism = set(), [], [], [], []
-        compared = 0
-        for sname, raw in src.items():
-            tname = prof.dataset_renames.get(sname, sname)
-            if tname not in nat:
-                continue
-            try:
-                tdv = prof.data_version_for(sname, H.read_header(raw)[2])
-                out = R.HBOSerializer(raw).prune_and_reserialize(list(prof.blacklist), tdv, dataset_path=sname)
-                if not out:
-                    decfail.append(f"{sname}: produced nothing"); continue
-                btree, _, bdv = H.decode(out, sname)
-                nt = D.collect(H.decode(nat[tname][0])[0])[0]
-            except Exception as e:
-                decfail.append(f"{sname}: {e}"); continue
-            compared += 1
-            bt = D.collect(btree)[0]
-            foreign |= set(bt) - set(nt)
-            for ty in set(bt) & set(nt):
-                for f in sorted(bt[ty] - nt[ty]):
-                    extra.append(f"{tname}:{ty}.{f}")
-                for f in sorted(nt[ty] - bt[ty]):    # native requires, built lacks -> load error
-                    missing.append(f"{tname}:{ty}.{f}")
-            if bdv != nat[tname][1][2]:
-                dvmism.append(f"{tname}: built={bdv} native={nat[tname][1][2]}")
-        ok = compared > 0 and not (foreign or extra or missing or decfail or dvmism)
-        allpass = allpass and ok
-        print(f"\n{'PASS' if ok else 'FAIL'}  {pname} "
-              f"({os.path.basename(hi_f)} -> {os.path.basename(lo_f)}), compared_streams={compared}")
-        if compared == 0:
-            print("   no comparable streams: no conversion evidence")
-        if foreign:
-            print("   foreign types:", sorted(foreign))
-        if missing:
-            print(f"   MISSING required members ({len(missing)}):", missing[:8], "..." if len(missing) > 8 else "")
-        if extra:
-            print(f"   non-conforming fields ({len(extra)}):", extra[:8], "..." if len(extra) > 8 else "")
-        if decfail:
-            print("   decode failures:", decfail[:5])
-        if dvmism:
-            print("   data_version mismatches:", dvmism[:5])
-    print(f"\n==== {'ALL PAIRS PASS' if allpass else 'FAILURES PRESENT'} ====")
-    return allpass
-
-
-def cmd_explain(name):
-    """Print what a profile will do (transforms + cumulative loss), composing chains."""
-    _, prof = _reload_with_profile(name)
-    print(f"profile {name}: {prof.data.get('from')} -> {prof.data.get('to')}  "
-          f"({prof.data.get('source_format')} -> {prof.data.get('target_format')})")
-    print(f"  schema types         : {len(prof.schema)}")
-    print(f"  type_rename          : {len(prof.type_rename)}  {dict(list(prof.type_rename.items())[:4])}")
-    print(f"  field_rename         : {len(prof.field_rename)}  {dict(list(prof.field_rename.items())[:4])}")
-    print(f"  field_retype (resize): {len(prof.field_retype)}  {dict(list(prof.field_retype.items())[:4])}")
-    print(f"  baking_baker_id_rename: {len(prof.baking_baker_id_rename)}")
-    print(f"  baking_tweak_rename  : {len(prof.baking_tweak_rename)}")
-    print(f"  DROPPED (blacklist)  : {len(prof.blacklist)}  {prof.blacklist[:8]}{'...' if len(prof.blacklist) > 8 else ''}")
-    print(f"  dataset_renames      : {len(prof.dataset_renames)}")
-    print(f"  target_max_data_version: {prof.target_max_data_version}")
+        compared += 1
+        try:
+            built, _, version = hbo.read(Migration(name, data, steps).write())
+            wanted, _, wanted_version = hbo.read(native[twin])
+        except ValueError as problem:
+            problems.append(f"{name}: {problem}")
+            continue
+        if version != wanted_version:
+            problems.append(f"{twin}: data version {version}, not {wanted_version}")
+        built, wanted = _observe(built), _observe(wanted)
+        problems += [f"{twin}: {type} does not exist there" for type in sorted(built.keys() - wanted.keys())]
+        for type in sorted(built.keys() & wanted.keys()):
+            problems += [f"{twin}: {type}.{field} is extra" for field in sorted(built[type].keys() - wanted[type].keys())]
+            problems += [f"{twin}: {type}.{field} is missing" for field in sorted(wanted[type].keys() - built[type].keys())]
+    return compared, problems
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Auto-map .spp version differences into a migration profile.")
-    ap.add_argument("src", nargs="?", help="source (higher version) .spp")
-    ap.add_argument("tgt", nargs="?", help="target (lower version) .spp")
-    ap.add_argument("--corpus", help="directory of v*.spp; use the latest patch per major/minor format")
-    ap.add_argument("--from", dest="vfrom", help="override source version label")
-    ap.add_argument("--to", dest="vto", help="override target version label")
-    ap.add_argument("--non-interactive", action="store_true")
-    ap.add_argument("--overwrite", action="store_true")
-    ap.add_argument("--out-profiles")
-    ap.add_argument("--out-schema")
-    ap.add_argument("--register-primitive")
-    ap.add_argument("--verify", action="store_true", help="parity-check downgrades against native lower files")
-    ap.add_argument("--explain", help="print what a profile (e.g. v12.1_to_v8.1) will do, then exit")
-    ap.add_argument("--print-diffs", action="store_true")
-    ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--today", default="1970-01-01")
-    a = ap.parse_args()
-
-    if a.register_primitive:
-        code, size = a.register_primitive.split("=")
-        path = os.path.join(DEF_PROFILES, "primitive_sizes.json")
-        with open(path, encoding="utf-8") as source:
-            data = json.load(source)
-        data.setdefault("registry", {})[code.strip()] = int(size)
-        if a.dry_run:
-            print(f"(dry-run) would register registry primitive {code}={size} in {path}")
-            return
-        with open(path, "w", encoding="utf-8") as output:
-            json.dump(data, output, indent=2)
-        print(f"registered registry primitive {code}={size} in {path}")
-        return
-
-    if a.explain:
-        cmd_explain(a.explain)
-        return
-
-    if a.verify:
-        if not a.corpus:
-            ap.error("--verify requires --corpus DIR")
-        import sys as _s
-        _s.exit(0 if cmd_verify(a.corpus, a) else 1)
-
-    if a.corpus:
-        labels = corpus_references(a.corpus)
-        if len(labels) < 2:
-            ap.error("mapping requires at least two distinct major/minor reference versions")
-        print_corpus(labels)
-        summaries = []
-        for (lo_l, lo_f), (hi_l, hi_f) in zip(labels, labels[1:]):
-            a.vfrom, a.vto = hi_l, lo_l        # downgrade: higher -> lower
-            summaries.append(run_pair(hi_f, lo_f, a, a.today))
-        print("\n==== corpus summary ====")
-        for s in summaries:
-            print(f"  {s['pair']:14} applied={s['applied']:3} asked={s['asked']:3} "
-                  f"todos={s['todos']:3} decode_fails={len(s['decode_fails'])}")
-        return
-
-    if not (a.src and a.tgt):
-        ap.error("provide SRC.spp TGT.spp, or --corpus DIR")
-    run_pair(a.src, a.tgt, a, a.today)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("projects", nargs="*", help="NEWER.spp OLDER.spp")
+    parser.add_argument("--corpus", help="a folder with one project, saved in several versions")
+    parser.add_argument("--verify", action="store_true", help="test the profiles, write nothing")
+    parser.add_argument("--non-interactive", action="store_true", help="list uncertain changes, do not ask")
+    parser.add_argument("--out", default=DATA, help="where to write (default: the profiles folder)")
+    args = parser.parse_args()
+    paths = [path for _, path in reversed(references(args.corpus))] if args.corpus else args.projects
+    if len(paths) < 2 or not args.corpus and len(paths) > 2:
+        parser.error("give a newer and an older project, or a folder with projects of at least two versions")
+    good = True
+    for newer, older in zip(paths, paths[1:]):
+        print(f"\n{Path(newer).name} -> {Path(older).name}")
+        if args.verify:
+            compared, problems = verify(newer, older)
+            good = good and compared > 0 and not problems
+            print(f"  {compared} streams compared, {len(problems)} differences")
+        else:
+            problems = map_pair(newer, older, args.out, ask=not args.non_interactive)
+            print(f"  written, {len(problems)} left to decide")
+        for problem in problems:
+            print(f"    {problem}")
+    sys.exit(not good)
 
 
 if __name__ == "__main__":

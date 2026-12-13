@@ -1,696 +1,147 @@
-import copy
-import sys
-import struct
+"""How captured pixels take the place of the features that a target cannot draw."""
 from pathlib import Path
+import struct
+import sys
 import unittest
 
-
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "spp_downgrader" / "spp_extractor"))
+sys.path.insert(0, str(ROOT / "spp_downgrader"))
+from engine.captures import Captures  # noqa: E402
+from test_hbo import obj, tree  # noqa: E402
 
-from lib.hbo_reserializer import _raster_replace as rr  # noqa: E402
-
-
-def prim(code, n):
-    return ("primitive", code, int(n).to_bytes(8 if code == 12 else 4, "little", signed=True))
+DATASET = "paint/document.bin"
 
 
-def obj(name, fields=None):
-    return (name, fields or [])
+def fill(uid, channels, code=12):
+    return obj("DataActionFill", uid=uid, channelTypes=(code, channels),
+               sources=[obj("DataSourceUniform", uid=uid + 1, channelTypes=(code, channels))])
 
 
-def field(name, value, code=0x12):
-    return (name, code, value)
+def layer(uid=42, type="DataLayerColor", code=12, **fields):
+    stacks = {name: obj("DataStackActions", uid=uid + at, items=[fill(uid + at + 1, 7, code)])
+              for name, at in (("actions", 100), ("maskActions", 200))}
+    return obj(type, uid=uid, **(stacks | fields))
 
 
-def oval(o):
-    return ("object", o)
+def document(*layers, channels=((9, 0), (9, 1))):
+    stack = obj("DataMaterialStack", channels=[obj("DataChannel", type=channel) for channel in channels],
+                stack=obj("DataStackLayers", uid=900, items=list(layers)))
+    return obj("DataDocument", materials=[obj("DataMaterial", stacks=[stack])])
 
 
-def arr(*objects):
-    return ("array", ("object", [("object", o) for o in objects]))
+def asset(url, kind="content", **where):
+    return {"url": url, "kind": kind, "material_index": 0, "stack_index": 0} | where
 
 
-def pint(value, code=12):
-    return int(value).to_bytes(8 if code == 12 else 4, "little", signed=True)
+def layers_of(root):
+    return root.objects("materials")[0].objects("stacks")[0].objects("stack")[0].objects("items")
 
 
-def pvalue(value, code=12):
-    return ("primitive", code, pint(value, code))
+def replace(root, scope, *assets, **request):
+    captures = Captures([{"id": "r", "scope": scope, "dataset": DATASET, "layer_uid": 42} | request], {"r": list(assets)})
+    captures.apply(root, DATASET)
+    return dict(captures.done)
 
 
-def channel_doc(*channel_types):
-    channels = [
-        obj("DataChannel", [field("type", pvalue(t, 9), 9)])
-        for t in channel_types
-    ]
-    return obj("DataDocument", [
-        field("materials", arr(obj("DataMaterial", [
-            field("stacks", arr(obj("DataMaterialStack", [
-                field("channels", arr(*channels), 19),
-            ])), 19),
-        ])), 19),
-        field("layers", ("array", ("object", [])), 19),
-    ])
+def images(stack):
+    """The channels and urls of the images that a stack of actions shows."""
+    return [(source.number("channelTypes"), source.objects("bitmap")[0].text("urlToBitmapRes"))
+            for action in stack.objects("items") for source in action.objects("sources")]
 
 
-def get_field(o, name):
-    return next(f for f in o[1] if f[0] == name)
+class CapturesTests(unittest.TestCase):
+    def test_a_layer_keeps_its_mask_and_shows_the_captured_channels(self):
+        root = document(layer())
+        mask = tree(layers_of(root)[0].field("maskActions").value)
+        self.assertEqual(replace(root, "layer", asset("/a", channel_index=0), asset("/b", channel_index=1)), {"layers": 1})
+        found, = layers_of(root)
+        self.assertEqual(images(found.objects("actions")[0]), [(1, "/a"), (2, "/b")])
+        self.assertEqual(tree(found.field("maskActions").value), mask)
 
+    def test_a_mask_becomes_one_image_and_the_content_stays(self):
+        root = document(layer())
+        content = tree(layers_of(root)[0].field("actions").value)
+        self.assertEqual(replace(root, "mask_stack", asset("/mask", "mask")), {"masks": 1})
+        found, = layers_of(root)
+        self.assertEqual(images(found.objects("maskActions")[0]), [(1, "/mask")])
+        self.assertEqual(tree(found.field("actions").value), content)
 
-def int_field(o, name):
-    raw = get_field(o, name)[2][2]
-    return int.from_bytes(raw, "little", signed=True)
+    def test_nothing_changes_without_an_image_for_this_dataset(self):
+        root = document(layer())
+        before = tree(root)
+        self.assertEqual(replace(root, "layer"), {})
+        self.assertEqual(replace(root, "layer", asset("/a", channel_index=0), dataset="other.bin"), {})
+        self.assertEqual(tree(root), before)
 
+    def test_a_captured_texture_set_covers_the_layers_and_keeps_them(self):
+        root = document(layer())
+        original = tree(layers_of(root)[0])
+        assets = [asset("/base", "full_stack_channel", channel_index=0), asset("/height", "full_stack_channel", channel_index=1)]
+        self.assertEqual(replace(root, "full_stack_channel", *assets, stack_uid=900), {"texture sets": 1})
+        below, group = layers_of(root)
+        self.assertEqual(tree(below), original)
+        self.assertEqual((group.type, group.text("label")), ("DataLayerGroup", "Universal SPP Raster - Base Color, Height"))
+        shown, = group.objects("subStack")[0].objects("items")
+        self.assertEqual(images(shown.objects("actions")[0]), [(1, "/base"), (2, "/height")])
+        action, = shown.objects("actions")[0].objects("items")
+        self.assertEqual((action.number("channelTypes"), action.number("projection")), (3, 0))
 
-class RasterReplaceTests(unittest.TestCase):
-    def test_native_channel_representation_controls_mask_lookup(self):
-        for code, values in ((9, (0, 7, 13, 64)), (21, (1, 128, 8192, 1 << 14))):
-            with self.subTest(code=code):
-                root = channel_doc(*values)
-                material = rr._object_array_from_field(root, 'materials')[0]
-                stack = rr._object_array_from_field(material, 'stacks')[0]
-                channels = rr._object_array_from_field(stack, 'channels')
-                for channel, value in zip(channels, values):
-                    channel[1][:] = [field('type', pvalue(value, code), code)]
-                lookup = rr._channel_mask_lookup(root)
-                self.assertEqual(list(lookup.values()), [1, 128, 8192, 1 << 14])
-                for index, expected in enumerate((1, 128, 8192, 1 << 14)):
-                    entry = dict(material_index=0, stack_index=0, channel_index=index)
-                    self.assertEqual(rr._entry_channel_mask(entry, lookup), expected)
+    def test_uv_tiles_become_layers_in_a_group(self):
+        def tiles(group):
+            made = group.objects("subStack")[0].objects("items")
+            self.assertEqual([struct.unpack("<2i", tile.objects("enabledUVTileList")[0].field("value").value) for tile in made],
+                             [(0, 0), (1, 0)])
+            self.assertEqual([tile.number("enabledUVTileDefault") for tile in made], [0, 0])
+            return made
 
-        root = channel_doc(0, 3, 1)
-        material = rr._object_array_from_field(root, 'materials')[0]
-        stack = rr._object_array_from_field(material, 'stacks')[0]
-        channels = rr._object_array_from_field(stack, 'channels')
-        for channel, code, value in zip(channels, (21, 21, 12), (0, 3, 1)):
-            channel[1][:] = [field('type', pvalue(value, code), code)]
-        self.assertEqual(rr._channel_mask_lookup(root), {})
+        contents = [asset(f"/content{tile}", channel_index=0, uv_tile=tile) for tile in (1001, 1002)]
+        masks = [asset(f"/mask{tile}", "mask", uv_tile=tile) for tile in (1001, 1002)]
+        root = document(layer())
+        mask = tree(layers_of(root)[0].field("maskActions").value)
+        replace(root, "layer", *contents)
+        group, = layers_of(root)
+        self.assertEqual((group.type, tree(group.field("maskActions").value)), ("DataLayerGroup", mask))
+        self.assertEqual([images(tile.objects("actions")[0]) for tile in tiles(group)], [[(1, "/content1001")], [(1, "/content1002")]])
 
-    def test_capture_channel_names_override_mapexport_array_indexes(self):
-        lookup = {(0, 0, 0): 1}
+        root = document(layer())
+        replace(root, "mask_stack", *contents, *masks)
+        group, = layers_of(root)
+        self.assertIsNone(group.field("maskActions").value)
+        self.assertEqual([images(tile.objects("maskActions")[0]) for tile in tiles(group)], [[(1, "/mask1001")], [(1, "/mask1002")]])
 
-        roughness = rr._entry_channel_mask({
-            "channel": "roughness",
-            "material_index": 0,
-            "stack_index": 0,
-            "channel_index": 0,
-        }, lookup)
-        metallic = rr._entry_channel_mask({"channel": "metallic"}, {})
-        user0 = rr._entry_channel_mask({"channel": "user0"}, {})
-        user5 = rr._entry_channel_mask({"channel": "user5"}, {})
+        root = document(layer())
+        replace(root, "full_stack_channel", *(tile | {"kind": "full_stack_channel"} for tile in contents), stack_uid=900)
+        tiles(layers_of(root)[-1])
 
-        self.assertEqual(roughness, 1 << 7)
-        self.assertEqual(metallic, 1 << 13)
-        self.assertEqual(user0, 1 << 14)
-        self.assertEqual(user5, 1 << 19)
+    def test_masks_are_as_wide_as_those_of_the_project(self):
+        for code, user in ((12, 1 << 19), (22, 1 << 69)):
+            root = document(layer(code=code))
+            replace(root, "layer", asset("/user", channel="user5"))
+            action, = layers_of(root)[0].objects("actions")[0].objects("items")
+            field = action.objects("sources")[0].field("channelTypes")
+            self.assertEqual((field.code, field.number, action.number("channelTypes")), (code, user, user))
 
-    def test_primitive_int_reads_full_v12_channel_mask(self):
-        value = 1 << 69
-        self.assertEqual(
-            rr._primitive_int(("primitive", 22, value.to_bytes(16, "little"))),
-            value,
-        )
+    def test_names_decide_the_channel_before_positions(self):
+        numbers = {"basecolor": 0, "Base Color": 0, "roughness": 7, "metallic": 13, "user0": 14, "user5": 19}
+        for name, number in numbers.items():
+            root = document(layer())
+            replace(root, "layer", asset("/a", channel=name, channel_index=1), asset("/skipped", channel="unknown"))
+            self.assertEqual(images(layers_of(root)[0].objects("actions")[0]), [(1 << number, "/a")])
 
-    def test_mask_stack_replacement_uses_prepared_url(self):
-        root = obj("DataDocument", [
-            field("layers", ("array", ("object", [
-                ("object", obj("DataLayerColor", [
-                    field("uid", prim(12, 42), 12),
-                    field("maskActions", oval(obj("DataStackActions", [
-                        field("uid", prim(12, 100), 12),
-                        field("items", ("array", ("object", [])), 19),
-                    ]))),
-                ])),
-            ])), 19),
-        ])
-        requests = [{
-            "id": "rf_mask",
-            "scope": "mask_stack",
-            "layer_uid": 42,
-        }]
-        root, stats = rr.apply_raster_replacements(
-            root,
-            {"rf_mask": [{"url": "/Universal SPP Raster rf_mask?version=abc.image", "kind": "mask"}]},
-            requests=requests,
-        )
-        self.assertEqual(stats["mask_stacks_replaced"], 1)
-        layer = root[1][0][2][1][1][0][1]
-        mask_actions = next(f for f in layer[1] if f[0] == "maskActions")
-        stack = mask_actions[2][1]
-        self.assertEqual(stack[0], "DataStackActions")
-        fill = stack[1][1][2][1][1][0][1]
-        self.assertEqual(fill[0], "DataActionFill")
-        source = next(f for f in fill[1] if f[0] == "sources")[2][1][1][0][1]
-        bitmap = next(f for f in source[1] if f[0] == "bitmap")[2][1]
-        url = next(f for f in bitmap[1] if f[0] == "urlToBitmapRes")[2][1].decode("utf-8")
-        self.assertEqual(url, "/Universal SPP Raster rf_mask?version=abc.image")
+    def test_stored_channels_are_numbers_or_masks(self):
+        for code, stored in ((9, (0, 7, 13, 64)), (21, (1, 1 << 7, 1 << 13, 1 << 14))):
+            root = document(layer(), channels=[(code, channel) for channel in stored])
+            replace(root, "layer", *(asset(f"/{index}", channel_index=index) for index in range(4)))
+            self.assertEqual([channel for channel, _ in images(layers_of(root)[0].objects("actions")[0])], [1, 1 << 7, 1 << 13, 1 << 14])
+        root = document(layer(), channels=((21, 0), (21, 3), (12, 1)))
+        self.assertEqual(replace(root, "layer", *(asset(f"/{index}", channel_index=index) for index in range(3))), {})
 
-    def test_no_matching_asset_leaves_tree_alone(self):
-        root = obj("DataLayerColor", [
-            field("uid", prim(12, 42), 12),
-            field("maskActions", oval(obj("DataStackActions", []))),
-        ])
-        old_mask = root[1][1][2]
-        root, stats = rr.apply_raster_replacements(
-            root,
-            {},
-            requests=[{"id": "rf_mask", "scope": "mask_stack", "layer_uid": 42}],
-        )
-        self.assertEqual(stats["mask_stacks_replaced"], 0)
-        self.assertIs(root[1][1][2], old_mask)
-
-    def test_source_replacement_preserves_neighbor_sources(self):
-        root = channel_doc(0, 1)
-        action = obj("DataActionFill", [
-            field("uid", prim(12, 20), 12),
-            field("sources", arr(
-                obj("DataSourceUniform", [field("uid", prim(12, 25), 12)]),
-                obj("DataSourceFancy", [field("uid", prim(12, 30), 12)]),
-            ), 19),
-        ])
-        root[1][1] = field("layers", arr(obj("DataLayerColor", [
-            field("uid", prim(12, 42), 12),
-            field("actions", oval(obj("DataStackActions", [
-                field("uid", prim(12, 100), 12),
-                field("items", arr(action), 19),
-            ]))),
-        ])), 19)
-
-        root, stats = rr.apply_raster_replacements(
-            root,
-            {"rf_source": [{
-                "url": "/Universal SPP Raster rf_source?version=abc.image",
-                "kind": "content",
-                "material_index": 0,
-                "stack_index": 0,
-                "channel_index": 1,
-            }]},
-            requests=[{
-                "id": "rf_source",
-                "scope": "source",
-                "object_uid": 30,
-            }],
-        )
-
-        self.assertEqual(stats["sources_replaced"], 1)
-        layer = root[1][1][2][1][1][0][1]
-        stack = get_field(layer, "actions")[2][1]
-        fill = get_field(stack, "items")[2][1][1][0][1]
-        sources = get_field(fill, "sources")[2][1][1]
-        self.assertEqual([s[1][0] for s in sources], ["DataSourceUniform", "DataSourceBitmap"])
-        bitmap_source = sources[1][1]
-        self.assertEqual(int_field(bitmap_source, "channelTypes"), 2)
-
-    def test_content_action_replacement_uses_captured_channel_indexes(self):
-        root = channel_doc(0, 13)
-        unsupported = obj("DataActionGeneratorFancy", [
-            field("uid", prim(12, 70), 12),
-        ])
-        root[1][1] = field("layers", arr(obj("DataLayerColor", [
-            field("uid", prim(12, 42), 12),
-            field("actions", oval(obj("DataStackActions", [
-                field("uid", prim(12, 100), 12),
-                field("items", arr(unsupported), 19),
-            ]))),
-        ])), 19)
-
-        root, stats = rr.apply_raster_replacements(
-            root,
-            {"rf_action": [
-                {
-                    "url": "/Universal SPP Raster rf_action_base?version=abc.image",
-                    "kind": "content",
-                    "material_index": 0,
-                    "stack_index": 0,
-                    "channel_index": 0,
-                },
-                {
-                    "url": "/Universal SPP Raster rf_action_rough?version=def.image",
-                    "kind": "content",
-                    "material_index": 0,
-                    "stack_index": 0,
-                    "channel_index": 1,
-                },
-            ]},
-            requests=[{
-                "id": "rf_action",
-                "scope": "content_action",
-                "object_uid": 70,
-            }],
-        )
-
-        self.assertEqual(stats["content_actions_replaced"], 1)
-        layer = root[1][1][2][1][1][0][1]
-        stack = get_field(layer, "actions")[2][1]
-        fill = get_field(stack, "items")[2][1][1][0][1]
-        self.assertEqual(fill[0], "DataActionFill")
-        self.assertEqual(int_field(fill, "channelTypes"), 1 | (1 << 13))
-        sources = get_field(fill, "sources")[2][1][1]
-        self.assertEqual(len(sources), 2)
-        self.assertEqual([int_field(s[1], "channelTypes") for s in sources], [1, 1 << 13])
-
-    def test_synthesized_masks_follow_source_channel_mask_width(self):
-        from lib.hbo_reserializer._transforms import _narrow_channel_mask
-
-        def replaced_fill(source_code):
-            root = channel_doc(0)
-            mask = (1).to_bytes(16 if source_code == 22 else 8, "little")
-            root[1][1] = field("layers", arr(obj("DataLayerColor", [
-                field("uid", prim(12, 42), 12),
-                field("channelTypes", ("primitive", source_code, mask), source_code),
-                field("actions", oval(obj("DataStackActions", [
-                    field("uid", prim(12, 100), 12),
-                    field("items", arr(obj("DataActionGeneratorFancy", [
-                        field("uid", prim(12, 70), 12),
-                    ])), 19),
-                ]))),
-            ])), 19)
-            root, stats = rr.apply_raster_replacements(
-                root,
-                {"rf_action": [
-                    {"url": "/base.image", "kind": "content", "channel": "basecolor"},
-                    {"url": "/user2.image", "kind": "content", "channel": "user2"},
-                ]},
-                requests=[{"id": "rf_action", "scope": "content_action", "object_uid": 70}],
-            )
-            self.assertEqual(stats["content_actions_replaced"], 1)
-            layer = root[1][1][2][1][1][0][1]
-            return get_field(get_field(layer, "actions")[2][1], "items")[2][1][1][0][1]
-
-        legacy = get_field(replaced_fill(12), "channelTypes")
-        self.assertEqual(legacy[1], 12)
-        self.assertEqual(rr._primitive_int(legacy[2]), 1 | (1 << 16))
-
-        wide_fill = replaced_fill(22)
-        wide = get_field(wide_fill, "channelTypes")
-        self.assertEqual((wide[1], wide[2][1], len(wide[2][2])), (22, 22, 16))
-        self.assertEqual(rr._primitive_int(wide[2]), 1 | (1 << 66))
-        for source in get_field(wide_fill, "sources")[2][1][1]:
-            self.assertEqual(get_field(source[1], "channelTypes")[1], 22)
-        # Older targets narrow code 22 back to the legacy layout.
-        self.assertEqual(int.from_bytes(_narrow_channel_mask(wide[2][2], 8), "little"),
-                         1 | (1 << 16))
-
-    def test_group_replacement_uses_group_scope_assets(self):
-        root = channel_doc(0)
-        group = obj("DataActionGroup", [
-            field("uid", prim(12, 70), 12),
-            field("subStack", oval(obj("DataStackActions", [
-                field("uid", prim(12, 71), 12),
-                field("items", arr(obj("DataActionGeneratorFancy", [
-                    field("uid", prim(12, 72), 12),
-                ])), 19),
-            ]))),
-        ])
-        root[1][1] = field("layers", arr(obj("DataLayerColor", [
-            field("uid", prim(12, 42), 12),
-            field("actions", oval(obj("DataStackActions", [
-                field("uid", prim(12, 100), 12),
-                field("items", arr(group), 19),
-            ]))),
-        ])), 19)
-
-        root, stats = rr.apply_raster_replacements(
-            root,
-            {"rf_group": [{
-                "url": "/Universal SPP Raster rf_group?version=abc.image",
-                "kind": "group",
-                "material_index": 0,
-                "stack_index": 0,
-                "channel_index": 0,
-            }]},
-            requests=[{"id": "rf_group", "scope": "group", "object_uid": 70}],
-        )
-
-        self.assertEqual(stats["content_actions_replaced"], 1)
-        layer = root[1][1][2][1][1][0][1]
-        stack = get_field(layer, "actions")[2][1]
-        fill = get_field(stack, "items")[2][1][1][0][1]
-        self.assertEqual(fill[0], "DataActionFill")
-        self.assertEqual(int_field(fill, "channelTypes"), 1)
-
-    def test_layer_replacement_keeps_mask_stack_and_replaces_actions(self):
-        root = channel_doc(0)
-        original_mask = oval(obj("DataStackActions", [
-            field("uid", prim(12, 200), 12),
-            field("items", ("array", ("object", [])), 19),
-        ]))
-        root[1][1] = field("layers", arr(obj("DataLayerColor", [
-            field("uid", prim(12, 42), 12),
-            field("actions", oval(obj("DataStackActions", [
-                field("uid", prim(12, 100), 12),
-                field("items", arr(obj("DataActionGeneratorFancy", [
-                    field("uid", prim(12, 101), 12),
-                ])), 19),
-            ]))),
-            field("maskActions", original_mask),
-        ])), 19)
-
-        root, stats = rr.apply_raster_replacements(
-            root,
-            {"rf_layer": [{
-                "url": "/Universal SPP Raster rf_layer?version=abc.image",
-                "kind": "content",
-                "material_index": 0,
-                "stack_index": 0,
-                "channel_index": 0,
-            }]},
-            requests=[{"id": "rf_layer", "scope": "layer", "layer_uid": 42, "object_uid": 42}],
-        )
-
-        self.assertEqual(stats["layers_replaced"], 1)
-        layer = root[1][1][2][1][1][0][1]
-        self.assertIs(get_field(layer, "maskActions")[2], original_mask)
-        action_stack = get_field(layer, "actions")[2][1]
-        fill = get_field(action_stack, "items")[2][1][1][0][1]
-        self.assertEqual(fill[0], "DataActionFill")
-        self.assertEqual(int_field(fill, "channelTypes"), 1)
-
-    def test_full_stack_replacement_adds_named_top_group_and_preserves_original_channels(self):
-        content_fill = obj("DataActionFill", [
-            field("uid", prim(12, 101), 12),
-            field("channelTypes", pvalue(7), 12),
-            field("sources", arr(obj("DataSourceUniform", [
-                field("uid", prim(12, 102), 12),
-                field("channelTypes", pvalue(7), 12),
-            ])), 19),
-        ])
-        mask_fill = obj("DataActionFill", [
-            field("uid", prim(12, 201), 12),
-            field("channelTypes", pvalue(1), 12),
-            field("sources", arr(obj("DataSourceUniform", [
-                field("uid", prim(12, 202), 12),
-                field("channelTypes", pvalue(1), 12),
-            ])), 19),
-        ])
-        root = obj("DataDocument", [
-            field("materials", arr(obj("DataMaterial", [
-                field("stacks", arr(obj("DataMaterialStack", [
-                    field("channels", arr(
-                        obj("DataChannel", [field("type", pvalue(0, 9), 9)]),
-                        obj("DataChannel", [field("type", pvalue(1, 9), 9)]),
-                    ), 19),
-                    field("stack", oval(obj("DataStackLayers", [
-                        field("uid", prim(12, 900), 12),
-                        field("items", arr(obj("DataLayerColor", [
-                            field("uid", prim(12, 42), 12),
-                            field("actions", oval(obj("DataStackActions", [
-                                field("uid", prim(12, 100), 12),
-                                field("items", arr(content_fill), 19),
-                            ]))),
-                            field("maskActions", oval(obj("DataStackActions", [
-                                field("uid", prim(12, 200), 12),
-                                field("items", arr(mask_fill), 19),
-                            ]))),
-                        ])), 19),
-                    ]))),
-                ])), 19),
-            ])), 19),
-        ])
-
-        root, stats = rr.apply_raster_replacements(
-            root,
-            {"rf_stack": [
-                {
-                    "url": "/Universal SPP Raster rf_stack_base?version=abc.image",
-                    "kind": "full_stack_channel",
-                    "material_index": 0,
-                    "stack_index": 0,
-                    "channel_index": 0,
-                },
-                {
-                    "url": "/Universal SPP Raster rf_stack_height?version=def.image",
-                    "kind": "full_stack_channel",
-                    "material_index": 0,
-                    "stack_index": 0,
-                    "channel_index": 1,
-                },
-            ]},
-            requests=[{"id": "rf_stack", "scope": "full_stack_channel", "stack_uid": 900}],
-        )
-
-        self.assertEqual(stats["full_stacks_replaced"], 1)
-        material = root[1][0][2][1][1][0][1]
-        stack_obj = get_field(material, "stacks")[2][1][1][0][1]
-        layer_stack = get_field(stack_obj, "stack")[2][1]
-        items = get_field(layer_stack, "items")[2][1][1]
-        self.assertEqual(len(items), 2)
-        original_layer = items[0][1]
-        raster_group = items[1][1]
-        self.assertEqual(raster_group[0], "DataLayerGroup")
-        self.assertEqual(
-            get_field(raster_group, "label")[2][1].decode("utf-8"),
-            "Universal SPP Raster - Base Color, Height",
-        )
-        raster_items = get_field(get_field(raster_group, "subStack")[2][1], "items")[2][1][1]
-        self.assertEqual(len(raster_items), 1)
-        raster_layer = raster_items[0][1]
-        fill = get_field(get_field(raster_layer, "actions")[2][1], "items")[2][1][1][0][1]
-        self.assertEqual(fill[0], "DataActionFill")
-        self.assertEqual(int_field(fill, "channelTypes"), 3)
-        self.assertEqual(int_field(fill, "projection"), 0)
-
-        original_fill = get_field(get_field(original_layer, "actions")[2][1], "items")[2][1][1][0][1]
-        original_source = get_field(original_fill, "sources")[2][1][1][0][1]
-        self.assertEqual(int_field(original_fill, "channelTypes"), 7)
-        self.assertEqual(int_field(original_source, "channelTypes"), 7)
-        original_mask_fill = get_field(
-            get_field(original_layer, "maskActions")[2][1], "items"
-        )[2][1][1][0][1]
-        original_mask_source = get_field(original_mask_fill, "sources")[2][1][1][0][1]
-        self.assertEqual(int_field(original_mask_fill, "channelTypes"), 1)
-        self.assertEqual(int_field(original_mask_source, "channelTypes"), 1)
-
-    def test_full_stack_uv_tiles_are_contained_in_the_raster_group(self):
-        root = obj("DataDocument", [
-            field("materials", arr(obj("DataMaterial", [
-                field("stacks", arr(obj("DataMaterialStack", [
-                    field("channels", arr(obj("DataChannel", [
-                        field("type", pvalue(0, 9), 9),
-                    ])), 19),
-                    field("stack", oval(obj("DataStackLayers", [
-                        field("uid", prim(12, 900), 12),
-                        field("items", arr(obj("DataLayerColor", [
-                            field("uid", prim(12, 42), 12),
-                            field("actions", oval(obj("DataStackActions", [
-                                field("uid", prim(12, 100), 12),
-                                field("items", ("array", ("object", [])), 19),
-                            ]))),
-                        ])), 19),
-                    ]))),
-                ])), 19),
-            ])), 19),
-        ])
-        assets = [
-            {"url": "/stack1001", "kind": "full_stack_channel", "channel": "baseColor",
-             "material_index": 0, "stack_index": 0, "uv_tile": 1001},
-            {"url": "/stack1002", "kind": "full_stack_channel", "channel": "baseColor",
-             "material_index": 0, "stack_index": 0, "uv_tile": 1002},
-        ]
-
-        root, stats = rr.apply_raster_replacements(
-            root,
-            {"rf_stack": assets},
-            requests=[{"id": "rf_stack", "scope": "full_stack_channel", "stack_uid": 900,
-                       "material_index": 0, "stack_index": 0}],
-        )
-
-        self.assertEqual(stats["full_stacks_replaced"], 1)
-        material = root[1][0][2][1][1][0][1]
-        stack_obj = get_field(material, "stacks")[2][1][1][0][1]
-        items = get_field(get_field(stack_obj, "stack")[2][1], "items")[2][1][1]
-        group = items[-1][1]
-        children = get_field(get_field(group, "subStack")[2][1], "items")[2][1][1]
-        self.assertEqual(len(children), 2)
-        self.assertEqual(
-            [struct.unpack("<ii", get_field(
-                get_field(child[1], "enabledUVTileList")[2][1][1][0][1], "value"
-            )[2][2]) for child in children],
-            [(0, 0), (1, 0)],
-        )
-
-    def test_composited_effect_overlays_cannot_be_masked_again(self):
-        original_children = [
-            obj("DataLayerColor", [
-                field("uid", prim(12, 40), 12),
-                field("label", ("string", b"Before"), 16),
-            ]),
-            obj("DataLayerGroup", [
-                field("uid", prim(12, 50), 12),
-                field("label", ("string", b"Iris Right Override"), 16),
-                field("enabled", pvalue(0, 10), 10),
-                field("GUIcollapsedState", pvalue(1, 10), 10),
-            ]),
-            obj("DataLayerGroup", [
-                field("uid", prim(12, 51), 12),
-                field("label", ("string", b"Iris Left Override"), 16),
-                field("enabled", pvalue(1, 10), 10),
-            ]),
-            obj("DataLayerColor", [
-                field("uid", prim(12, 52), 12),
-                field("label", ("string", b"After"), 16),
-            ]),
-        ]
-        root = obj("DataDocument", [
-            field("materials", arr(obj("DataMaterial", [
-                field("stacks", arr(obj("DataMaterialStack", [
-                    field("channels", arr(obj("DataChannel", [
-                        field("type", pvalue(0, 9), 9),
-                    ])), 19),
-                    field("stack", oval(obj("DataStackLayers", [
-                        field("uid", prim(12, 900), 12),
-                        field("items", arr(obj("DataLayerGroup", [
-                            field("uid", prim(12, 42), 12),
-                            field("label", ("string", b"Original Eyes"), 16),
-                            field("subStack", oval(obj("DataStackLayers", [
-                                field("uid", prim(12, 43), 12),
-                                field("items", arr(*original_children), 19),
-                            ]))),
-                        ])), 19),
-                    ]))),
-                ])), 19),
-            ])), 19),
-        ])
-        shared = {
-            "url": "/shared-final-basecolor",
-            "kind": "full_stack_channel",
-            "channel": "baseColor",
-            "material_index": 0,
-            "stack_index": 0,
-            "uv_tile": 1001,
-        }
-        replacements = {
-            "rf_right": [dict(shared), {
-                "url": "/right-mask", "kind": "mask", "uv_tile": 1001,
-                "material_index": None, "stack_index": None,
-            }],
-            "rf_left": [dict(shared), {
-                "url": "/left-mask", "kind": "mask", "uv_tile": 1001,
-                "material_index": None, "stack_index": None,
-            }],
-        }
-        requests = [
-            {"id": "rf_right", "scope": "effect_overlay", "layer_uid": 50,
-             "stack_uid": 900, "material_index": 0, "stack_index": 0,
-             "label": "Iris Right Override"},
-            {"id": "rf_left", "scope": "effect_overlay", "layer_uid": 51,
-             "stack_uid": 900, "material_index": 0, "stack_index": 0,
-             "label": "Iris Left Override"},
-        ]
-
-        original = copy.deepcopy(root)
+    def test_captures_of_early_versions_must_be_made_again(self):
+        root = document(layer())
+        before = tree(root)
         with self.assertRaisesRegex(ValueError, "already contain the mask"):
-            rr.apply_raster_replacements(root, replacements, requests=requests)
-        self.assertEqual(root, original)
-
-    def test_legacy_channel_name_mapping_is_conservative(self):
-        root = obj("DataLayerColor", [
-            field("uid", prim(12, 42), 12),
-            field("actions", oval(obj("DataStackActions", [
-                field("uid", prim(12, 100), 12),
-                field("items", arr(obj("DataActionFancy", [
-                    field("uid", prim(12, 70), 12),
-                ])), 19),
-            ]))),
-        ])
-
-        root, stats = rr.apply_raster_replacements(
-            root,
-            {"rf_action": [
-                {"url": "/Universal SPP Raster rf_action?version=abc.image", "kind": "content", "channel": "basecolor"},
-                {"url": "/Universal SPP Raster rf_skip?version=def.image", "kind": "content", "channel": "unknown_special"},
-            ]},
-            requests=[{"id": "rf_action", "scope": "content_action", "object_uid": 70}],
-        )
-
-        self.assertEqual(stats["content_actions_replaced"], 1)
-        self.assertEqual(stats["channel_assets_skipped"], 1)
-        stack = get_field(root, "actions")[2][1]
-        fill = get_field(stack, "items")[2][1][1][0][1]
-        self.assertEqual(int_field(fill, "channelTypes"), 1)
-
-    def test_uv_tile_layer_replacement_builds_tile_scoped_children(self):
-        root = channel_doc(0)
-        original_mask = oval(obj("DataStackActions", [
-            field("uid", prim(12, 200), 12),
-            field("items", ("array", ("object", [])), 19),
-        ]))
-        root[1][1] = field("layers", arr(obj("DataLayerColor", [
-            field("uid", prim(12, 42), 12),
-            field("actions", oval(obj("DataStackActions", [
-                field("uid", prim(12, 100), 12),
-                field("items", ("array", ("object", [])), 19),
-            ]))),
-            field("maskActions", original_mask),
-        ])), 19)
-
-        root, stats = rr.apply_raster_replacements(
-            root,
-            {"rf_layer": [
-                {"url": "/tile1001", "kind": "content", "material_index": 0,
-                 "stack_index": 0, "channel_index": 0, "uv_tile": 1001},
-                {"url": "/tile1002", "kind": "content", "material_index": 0,
-                 "stack_index": 0, "channel_index": 0, "uv_tile": 1002},
-            ]},
-            requests=[{"id": "rf_layer", "scope": "layer", "layer_uid": 42}],
-        )
-
-        self.assertEqual(stats["layers_replaced"], 1)
-        wrapper = root[1][1][2][1][1][0][1]
-        self.assertEqual(wrapper[0], "DataLayerGroup")
-        self.assertEqual(get_field(wrapper, "maskActions")[2], original_mask)
-        child_stack = get_field(wrapper, "subStack")[2][1]
-        children = get_field(child_stack, "items")[2][1][1]
-        self.assertEqual(len(children), 2)
-        coords = []
-        for child_value in children:
-            child = child_value[1]
-            self.assertEqual(int_field(child, "enabledUVTileDefault"), 0)
-            boxes = get_field(child, "enabledUVTileList")[2][1][1]
-            raw = get_field(boxes[0][1], "value")[2][2]
-            coords.append(struct.unpack("<ii", raw))
-        self.assertEqual(coords, [(0, 0), (1, 0)])
-
-    def test_uv_tile_mask_replacement_wraps_content_and_mask_per_tile(self):
-        root = channel_doc(0)
-        root[1][1] = field("layers", arr(obj("DataLayerColor", [
-            field("uid", prim(12, 42), 12),
-            field("actions", oval(obj("DataStackActions", [
-                field("uid", prim(12, 100), 12),
-                field("items", ("array", ("object", [])), 19),
-            ]))),
-            field("maskActions", oval(obj("DataStackActions", []))),
-        ])), 19)
-        assets = []
-        for uv_tile in (1001, 1002):
-            assets.extend([
-                {"url": f"/content{uv_tile}", "kind": "content", "material_index": 0,
-                 "stack_index": 0, "channel_index": 0, "uv_tile": uv_tile},
-                {"url": f"/mask{uv_tile}", "kind": "mask", "uv_tile": uv_tile},
-            ])
-
-        root, stats = rr.apply_raster_replacements(
-            root,
-            {"rf_mask": assets},
-            requests=[{"id": "rf_mask", "scope": "mask_stack", "layer_uid": 42}],
-        )
-
-        self.assertEqual(stats["mask_stacks_replaced"], 1)
-        wrapper = root[1][1][2][1][1][0][1]
-        self.assertEqual(wrapper[0], "DataLayerGroup")
-        self.assertEqual(get_field(wrapper, "maskActions")[2][0], "object_null")
-        children = get_field(get_field(wrapper, "subStack")[2][1], "items")[2][1][1]
-        self.assertEqual(len(children), 2)
-        mask_urls = []
-        for child_value in children:
-            child = child_value[1]
-            mask_stack = get_field(child, "maskActions")[2][1]
-            mask_fill = get_field(mask_stack, "items")[2][1][1][0][1]
-            mask_source = get_field(mask_fill, "sources")[2][1][1][0][1]
-            bitmap = get_field(mask_source, "bitmap")[2][1]
-            mask_urls.append(get_field(bitmap, "urlToBitmapRes")[2][1].decode("utf-8"))
-        self.assertEqual(mask_urls, ["/mask1001", "/mask1002"])
+            replace(root, "effect_overlay", asset("/a", channel_index=0))
+        self.assertEqual(tree(root), before)
 
 
 if __name__ == "__main__":

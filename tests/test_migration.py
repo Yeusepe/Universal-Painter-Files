@@ -1,0 +1,154 @@
+"""One stream through the steps of a conversion: what changes, what is lost, and what stops it."""
+from pathlib import Path
+import struct
+import sys
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "spp_downgrader"))
+from engine import hbo  # noqa: E402
+from engine.migrate import Migration  # noqa: E402
+from engine.profile import Profile, Step, load  # noqa: E402
+from test_hbo import obj, tree  # noqa: E402
+
+
+def migrate(root, *steps, registry=True, dataset="paint/custom.bin", **options):
+    """The migration through a real profile, or through steps given as their rules."""
+    profile = steps[0] if isinstance(steps[0], Profile) else Profile([Step({"target_format": "inline"} | rules) for rules in steps])
+    return Migration(dataset, hbo.write(root, registry, 91), profile, **options)
+
+
+def written(migration):
+    return hbo.read(migration.write())[0]
+
+
+class MigrationTests(unittest.TestCase):
+    def test_steps_run_in_order(self):
+        cases = [
+            (obj("Root", a=True), dict(field_rename={"Root.a": "b"}, schema={"Root": ["b"]}),
+             dict(field_rename={"Root.b": "c"}, schema={"Root": ["c"]}), obj("Root", c=True)),
+            (obj("Start", value=(9, 3)), dict(type_rename={"Start": "Middle"}), dict(field_retype={"Middle.value": 10}),
+             obj("Middle", value=(10, 3))),
+            (obj("Root", value=(22, 1)), dict(primitive_retype={"22": 12}), dict(primitive_retype={"12": 5}),
+             obj("Root", value=(5, 1))),
+        ]
+        for root, first, second, expected in cases:
+            for middle in ("registry", "inline"):
+                with self.subTest(root=root.type, middle=middle):
+                    moved = migrate(root, first | dict(target_format=middle, target_max_data_version=89),
+                                    second | dict(target_max_data_version=81))
+                    converted, registry, version = hbo.read(moved.write())
+                    self.assertEqual((tree(converted), registry, version), (tree(expected), False, 81))
+
+    def test_inline_objects_never_become_registry_objects(self):
+        with self.assertRaisesRegex(ValueError, "Unsupported HBO migration"):
+            migrate(obj("Root"), dict(target_format="registry"), registry=False)
+        with self.assertRaisesRegex(ValueError, "Unsupported HBO migration"):
+            migrate(obj("Root"), {}, dict(target_format="registry"))
+
+    def test_unknown_rules_and_primitives_stop_the_conversion(self):
+        with self.assertRaisesRegex(ValueError, "Unknown rule for Root.value: typo"):
+            migrate(obj("Root", value=1), dict(field_value_transform={"Root.value": {"op": "typo"}}))
+        with self.assertRaisesRegex(ValueError, "Unknown target primitive width"):
+            migrate(obj("Root", value=1), dict(primitive_retype={"12": 254}))
+
+    def test_an_array_can_become_its_first_object(self):
+        for count in range(4):
+            with self.subTest(count=count):
+                items = [obj("Item", name=str(index)) for index in range(count)]
+                moved = migrate(obj("Owner", items=items), dict(field_rekind={"Owner.items": "object"}, schema={"Owner": ["items"]}))
+                self.assertEqual(dict(moved.lost_items), {"Owner.items": count - 1} if count > 1 else {})
+                self.assertEqual(len([loss for loss in moved.losses if "discards" in loss]), count > 1)
+                self.assertEqual([item.text("name") for item in written(moved).objects("items")], ["0"][:count])
+        numbers = [hbo.Field("", 5, struct.pack("<I", 1))]
+        with self.assertRaisesRegex(ValueError, "expected an object array"):
+            migrate(obj("Owner", items=numbers), dict(field_rekind={"Owner.items": "object"}), registry=False)
+
+    def test_fields_the_target_does_not_have_are_counted(self):
+        root = obj("DataChannel", uid=42, type=(9, 7))
+        for schema in ({}, {"DataChannel": ["uid", "type"]}, {"DataChannel": ["type", "uid"]}, {"DataChannel": []}):
+            with self.subTest(schema=schema):
+                moved, kept = migrate(root, dict(schema=schema)), schema.get("DataChannel", ["uid", "type"])
+                self.assertEqual(set(moved.lost_fields), {f"DataChannel.{name}" for name in ("uid", "type") if name not in kept})
+                self.assertEqual([field.name for field in written(moved).fields], kept)
+                self.assertEqual(len(moved.doubts), not schema)
+
+    def test_a_missing_required_value_is_reported_and_never_invented(self):
+        rules = dict(schema={"Owner": ["uid", "value"]}, required_fields={"Owner": ["value"]})
+        with self.assertRaisesRegex(ValueError, r"does not have: Owner\.value"):
+            migrate(obj("Owner", uid=42), rules)
+        self.assertEqual([field.name for field in written(migrate(obj("Owner", uid=42), rules | dict(required_fields={}))).fields], ["uid"])
+        with self.assertRaisesRegex(ValueError, "DataActionSmudge.projDuplicates"):
+            migrate(obj("DataActionSmudge", uid=42), load("10", "9"), registry=False)
+        smudge = written(migrate(obj("DataActionSmudge", uid=42, projDuplicates=False), load("10", "9"), registry=False))
+        self.assertEqual([field.name for field in smudge.fields], ["projDuplicates", "uid"])
+
+    def test_values_the_target_knows_stay(self):
+        for uid in (25, 125, 200, 999):
+            for type, name in (("DataStackActions", "maskActions"), ("DataSourceUniform", "uvGrid"), ("DataTweakFloat", "uvGrid")):
+                root = obj(type, uid=uid, **{name: obj("Kept")})
+                self.assertEqual(tree(written(migrate(root, {}))), tree(root))
+        root = obj("BakingMaterial", materialParameters=obj("BakingCommonParameters", commonParameters=None, uid=987654), uid=99)
+        parameters, = written(migrate(root, load("11", "10"))).objects("materialParameters")
+        self.assertEqual((parameters.type, parameters.number("uid")), ("BakingCommonParameters", 987654))
+
+    def test_an_object_goes_with_the_last_thing_it_needs(self):
+        def layer(*sources):
+            return obj("DataStackActions", items=[obj("DataActionFill", sources=list(sources)), obj("DataActionLevels")])
+        new, old = obj("NewSource"), obj("OldSource")
+        kept = written(migrate(layer(new, old), dict(blacklist=["NewSource"]))).objects("items")
+        self.assertEqual([item.type for item in kept[0].objects("sources")], ["OldSource"])
+        self.assertEqual([item.type for item in written(migrate(layer(new), dict(blacklist=["NewSource"]))).objects("items")],
+                         ["DataActionLevels"])
+
+    def test_only_the_unreadable_substance_graph_is_removed(self):
+        bad, good = "a" * 40 + ".sbsar", "b" * 40 + ".sbsar"
+        for type in ("DataSourceProcedural", "DataActionFilterProcedural"):
+            for url, kept in ((f"/any-name?version={bad}", False), (f"/metal?version={good}", True), ("/metal", True),
+                              (f"/metal/{bad}?version={good}", True), (f"/metal?version={bad}&version={good}", True)):
+                with self.subTest(type=type, url=url):
+                    root = obj("Root", items=[obj(type, procedural=obj("DataProcedural", urlToSbsRes=url))])
+                    self.assertEqual(len(written(migrate(root, {}, unreadable_graphs={bad})).objects("items")), kept)
+
+    def test_captures_apply_once_before_the_first_step(self):
+        captures = mock.Mock()
+        captures.apply.side_effect = lambda root, dataset: root.set("captured", 10, b"\1")
+        moved = migrate(obj("Root"), {}, {}, captures=captures)
+        captures.apply.assert_called_once()
+        self.assertEqual(tree(written(moved)), tree(obj("Root", captured=True)))
+
+    def test_older_versions_keep_a_resolution_override_in_the_source(self):
+        override = obj("DataResolutionOverride", mode=(9, 1), manualValue=(9, 2048))
+        source = written(migrate(obj("DataSourceText", resolutionOverride=override), {}))
+        self.assertEqual((source.number("manualResolutionOverride"), source.number("resolutionOverride")), (2048, 1))
+        self.assertEqual(tree(written(migrate(obj("DataSourceText", resolutionOverride=override), dict(target_format="registry")))),
+                         tree(obj("DataSourceText", resolutionOverride=override)))
+
+    def test_stencil_paint_becomes_projection_paint(self):
+        matrix = struct.pack("<16f", *range(16))
+        paint = written(migrate(obj("DataActionStencil", stencilMatrix=(14, matrix)), {}))
+        self.assertEqual(tree(paint), tree(obj("DataActionPaintProj", projMatrix=(14, matrix), sourceStencil=None)))
+
+    def test_a_decal_gets_one_inverse_matrix(self):
+        double = struct.pack("<16f", *(2 * (index % 5 == 0) for index in range(16)))
+        identity = struct.pack("<16f", *(index % 5 == 0 for index in range(16)))
+        rules = dict(field_value_transform={"Decal.projectionMatrix": {"op": "legacy_decal_projection"}})
+        decal = written(migrate(obj("Decal", projectionMatrix=(14, double), viewMatrix=(14, identity)), rules))
+        self.assertEqual(struct.unpack("<16f", decal.field("projViewInvMatrix").value)[::5], (0.5,) * 4)
+        self.assertEqual([field.name for field in decal.fields], ["color", "projViewInvMatrix"])
+        with mock.patch("builtins.print") as said:
+            decal = written(migrate(obj("Decal", projectionMatrix=(14, bytes(64)), viewMatrix=(14, identity)), rules))
+        self.assertEqual(decal.field("projViewInvMatrix").value, bytes(64))
+        self.assertIn("Warning", said.call_args.args[0])
+
+    def test_tonemapping_bounds_split_without_sharing_a_uid(self):
+        bounds = obj("DataTweakFloat2", identifier="Height.TonemappingBounds", uid=5, value=(6, struct.pack("<2f", 1, 2)))
+        tweaks = written(migrate(obj("BakingTweakList", tweaks=[bounds, obj("DataTweakInt", identifier="Other", uid=6)]), {})).objects("tweaks")
+        self.assertEqual([(tweak.text("identifier"), tweak.number("uid")) for tweak in tweaks],
+                         [("Height.TonemappingMin", 5), ("Height.TonemappingMax", 7), ("Other", 6)])
+        self.assertEqual([struct.unpack("<f", tweak.field("value").value)[0] for tweak in tweaks[:2]], [1, 2])
+
+
+if __name__ == "__main__":
+    unittest.main()

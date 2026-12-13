@@ -1,9 +1,8 @@
 {
   "from": 11,
   "to": 10,
-  "_comment": "Single source of truth for what differs between v11 and v10. Edit this, not the Python. Binary codecs (source_format parser / target_format writer) live in code; everything below is data. Generate a skeleton for a new step with: python debug/build_profile.py <new_vN.spp> <native_vN-1.spp>",
+  "_comment": "Single source of truth for what differs between v11 and v10. Edit this, not the Python. Generate one for a new step with: python debug/automap.py NEWER.spp OLDER.spp",
 
-  "source_format": "registry",
   "target_format": "inline",
 
   "target_max_data_version": 81,
