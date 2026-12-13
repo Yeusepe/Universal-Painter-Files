@@ -761,7 +761,7 @@ def _show_update_result(manual, menu, data, error):
         try:
             if error:
                 raise updater.UpdateError(error)
-            info = updater.latest_update_from_releases(json.loads(data.decode("utf-8")),
+            info = updater.latest_update_from_releases(json.loads(data.decode("utf-8")), updater.PLUGIN_VERSION,
                 include_prereleases=settings.get("include_prereleases", False))
         except Exception as problem:
             if manual:
