@@ -3,6 +3,6 @@ h5py
 lz4
 numpy
 mmh3
-pyspng
+pyspng>=0.1.4,<0.2  # 0.2 changed the decoder that engine/bitmap.py calls
 # py7zr is optional — used only for a substance-graph format check and skipped
 # gracefully if absent. It lives in requirements-dev.txt so the built exe bundles it.

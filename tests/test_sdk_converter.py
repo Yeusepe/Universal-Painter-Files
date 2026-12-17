@@ -26,7 +26,7 @@ class ConverterTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.base = Path(temporary.name)
+        self.base = Path(temporary.name).resolve()  # On macOS the temporary folder is a link.
         self.source = language_spp(self.base, points=20, builder=RegistryFixture)
         with h5py.File(self.source, "a") as native:
             native.create_dataset("projectsettings.ini", data=np.frombuffer(settings_bytes(), dtype="u1"))
