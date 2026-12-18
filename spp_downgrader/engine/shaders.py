@@ -9,6 +9,10 @@ OPENPBR_LOSS = (
 
 # Functions of Painter 11's shader library, written with the behaviour of Painter 10.
 STUBS = {"usesSSSScatteringColorChannel": "bool usesSSSScatteringColorChannel() { return false; }"}
+# Painter 8 also has no absorption, and its alpha library has another name.
+STUBS_8 = STUBS | {
+    "getAbsorptionColor": "vec3 getAbsorptionColor(SamplerSparse map, SparseCoord coord) { return vec3(1.0); }",
+    "color1Output": "void color1Output(vec4 color) {}"}
 
 
 def is_shader(dataset):
@@ -20,18 +24,20 @@ def uses_openpbr(data):
     return re.search(rb"^\s*import\s+lib-openpbr-[\w-]+\.glsl\b", source, re.M) is not None
 
 
-def convert(data):
-    """The shader for Painter 10, or None when it needs no change."""
-    if uses_openpbr(data):
+def convert(data, major=10):
+    """The shader for Painter 10 or older, or None when it needs no change."""
+    openpbr = uses_openpbr(data)
+    if openpbr:
         print("Warning: " + OPENPBR_LOSS)
-        return LEGACY_OPENPBR
     try:
-        text = data.decode("utf-8")
+        original = (LEGACY_OPENPBR if openpbr else data).decode("utf-8")
     except UnicodeDecodeError:
         return None
-    stubs = [stub for name, stub in STUBS.items() if f"{name}(" in text and not re.search(rf"\b(bool|void|float) {name}", text)]
+    text = original.replace("import lib-alpha-test.glsl", "import lib-alpha.glsl") if major < 9 else original
+    stubs = [stub for name, stub in (STUBS_8 if major < 9 else STUBS).items()
+             if f"{name}(" in text and not re.search(rf"\b(bool|void|float|vec3) {name}", text)]
     if not stubs:
-        return None
+        return text.encode() if openpbr or text != original else None
     lines = text.split("\n")
     after_imports = max((at + 1 for at, line in enumerate(lines) if line.strip().startswith("import ")), default=0)
     lines[after_imports:after_imports] = [

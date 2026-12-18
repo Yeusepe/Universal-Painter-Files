@@ -84,7 +84,7 @@ into `vNEW_to_vOLD.overrides.json`: its lists and tables are added, its other va
 | --- | --- |
 | `target_format` | `registry` (Painter 11 and newer) or `inline`. |
 | `schema_file`, `schema_add` | The fields of every type in the target, in order. |
-| `required_fields` | Fields without which the target fails. A project that lacks one is refused. |
+| `defaults` | Values of the fields that only the target has. Painter refuses a project that lacks one. |
 | `blacklist` | Types, or `Type.field`, to remove. |
 | `type_rename`, `field_rename` | New names. |
 | `field_retype`, `primitive_retype` | Another primitive code, for one field or everywhere. |
@@ -104,7 +104,8 @@ python spp_downgrader\debug\automap.py --corpus path\to\projects --verify
 ```
 
 The first command writes the profile. It uses what the files prove, asks about the rest, and keeps the
-answers in `profiles/decisions/`. The second converts every project of a folder and compares the result
+answers in `profiles/decisions/`. Then add the version to the list in `tests/test_migration.py`: the
+test names every field that still needs a value in `defaults`. The second converts every project of a folder and compares the result
 with the real one of the older version. That proves the structure, not that Painter shows the same
 picture.
 

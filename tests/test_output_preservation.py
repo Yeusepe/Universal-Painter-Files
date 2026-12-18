@@ -337,20 +337,18 @@ class NativeOutputTests(unittest.TestCase):
         self.assertEqual(list(self.base.glob(".uspp-*")), [])
 
     def test_a_failed_conversion_keeps_the_previous_project_and_the_archive(self):
-        for data in (hbo.write(obj("Root", uid=1), True, 91)[:-1], hbo.write(obj("DataActionSmudge", uid=1), True, 91)):
-            with h5py.File(self.source, "a") as native:
-                if "custom.bin" in native:
-                    del native["custom.bin"]
-                native.create_dataset("custom.bin", data=np.frombuffer(data, dtype="u1"))
-            archive, target = self.base / "chain.uspp", self.base / "previous.spp"
-            pack(self.source, archive)
-            before = archive.read_bytes()
-            target.write_bytes(b"previous native output")
-            with self.subTest(data=data), self.assertRaisesRegex(ValueError, "HBO migration failed for custom.bin"):
-                build(archive, target, profile=load("12.1", "9"), target="9")
-            self.assertEqual(target.read_bytes(), b"previous native output")
-            self.assertEqual(archive.read_bytes(), before)
-            self.assertEqual(list(self.base.glob(".uspp-*")), [])
+        damaged = hbo.write(obj("Root", uid=1), True, 91)[:-1]
+        with h5py.File(self.source, "a") as native:
+            native.create_dataset("custom.bin", data=np.frombuffer(damaged, dtype="u1"))
+        archive, target = self.base / "chain.uspp", self.base / "previous.spp"
+        pack(self.source, archive)
+        before = archive.read_bytes()
+        target.write_bytes(b"previous native output")
+        with self.assertRaisesRegex(ValueError, "HBO migration failed for custom.bin"):
+            build(archive, target, profile=load("12.1", "9"), target="9")
+        self.assertEqual(target.read_bytes(), b"previous native output")
+        self.assertEqual(archive.read_bytes(), before)
+        self.assertEqual(list(self.base.glob(".uspp-*")), [])
 
 @unittest.skipUnless(os.name == "nt", "build.ps1 stages the Windows converter")
 class BuildStagingTests(unittest.TestCase):
