@@ -49,7 +49,7 @@ class Step:
         self.registry = rules.get("target_format") == "registry"
         self.schema = rules.get("schema") or (read_json(rules["schema_file"]) if "schema_file" in rules else {})
         self.schema = self.schema | rules.get("schema_add", {})
-        self.required = rules.get("required_fields", {})
+        self.defaults = rules.get("defaults", {})
         self.blacklist = set(rules.get("blacklist", ()))
         self.type_rename = rules.get("type_rename", {})
         self.dataset_renames = rules.get("dataset_renames", {})

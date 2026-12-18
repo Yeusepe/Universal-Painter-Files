@@ -13,5 +13,16 @@
     },
     "SettingsSolo.channelType": { "op": "channel_enum_to_legacy_bitmask", "code": 12 },
     "DataProceduralInput.channelType": { "op": "channel_enum_to_legacy_bitmask", "code": 21 }
+  },
+
+  "_comment_defaults": "Fields that the target needs and no source has, as [primitive code, hex value]. Objects are {type: fields}. Values of native Painter 12 projects.",
+  "defaults": {
+    "BakingSkewmapMaterialData": {
+      "normalsSize": [1, "0ad7a33c"],
+      "skewmapOverlay": [9, "01000000"]
+    },
+    "DataChannel": {
+      "userIsColorManaged": [10, "00"]
+    }
   }
 }

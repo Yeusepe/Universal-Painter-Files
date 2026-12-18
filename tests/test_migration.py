@@ -9,8 +9,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "spp_downgrader"))
 from engine import hbo  # noqa: E402
 from engine.migrate import Migration  # noqa: E402
-from engine.profile import Profile, Step, load  # noqa: E402
+from engine.profile import Profile, Step, load, read_json  # noqa: E402
 from test_hbo import obj, tree  # noqa: E402
+
+VERSIONS = ["12.1", "12", "11", "10", "9", "8.1"]
 
 
 def migrate(root, *steps, registry=True, dataset="paint/custom.bin", **options):
@@ -74,15 +76,30 @@ class MigrationTests(unittest.TestCase):
                 self.assertEqual([field.name for field in written(moved).fields], kept)
                 self.assertEqual(len(moved.doubts), not schema)
 
-    def test_a_missing_required_value_is_reported_and_never_invented(self):
-        rules = dict(schema={"Owner": ["uid", "value"]}, required_fields={"Owner": ["value"]})
-        with self.assertRaisesRegex(ValueError, r"does not have: Owner\.value"):
-            migrate(obj("Owner", uid=42), rules)
-        self.assertEqual([field.name for field in written(migrate(obj("Owner", uid=42), rules | dict(required_fields={}))).fields], ["uid"])
-        with self.assertRaisesRegex(ValueError, "DataActionSmudge.projDuplicates"):
-            migrate(obj("DataActionSmudge", uid=42), load("10", "9"), registry=False)
-        smudge = written(migrate(obj("DataActionSmudge", uid=42, projDuplicates=False), load("10", "9"), registry=False))
-        self.assertEqual([field.name for field in smudge.fields], ["projDuplicates", "uid"])
+    def test_fields_that_only_the_target_has_get_their_default(self):
+        rules = dict(schema={"Owner": ["plain", "uid", "child", "none"]}, defaults={"Owner": {
+            "plain": [10, "ff"], "child": [18, {"Child": {"items": [19, [{"Item": {"uid": [12, "01" + "00" * 7]}}]]}}], "none": [18, None]}})
+        given = written(migrate(obj("Owner", uid=42), rules))
+        self.assertEqual([field.name for field in given.fields], ["plain", "uid", "child", "none"])
+        self.assertEqual((given.number("plain"), given.objects("child")[0].objects("items")[0].number("uid"), given.objects("none")), (255, 1, []))
+        self.assertEqual(written(migrate(obj("Owner", uid=42, plain=False), rules)).number("plain"), 0)
+
+    def test_every_step_supplies_the_fields_that_its_source_lacks(self):
+        """Painter refuses a whole project when one of them is missing."""
+        for source, target in zip(VERSIONS, VERSIONS[1:]):
+            step, before = load(source, target).steps[0], load(VERSIONS[0], source)
+            schema = before.schema if before else read_json(f"v{source}_schema.json")
+            for type, fields in schema.items():
+                name = step.type_rename.get(type, type)
+                moved = {step.fields[type].get(field, {}).get("field_rename", field) for field in fields}
+                lacking = set(step.schema.get(name, ())) - moved - step.defaults.get(name, {}).keys()
+                self.assertEqual(lacking, set(), f"{name}, {source} to {target}")
+
+    def test_a_fill_keeps_its_tiling_in_painter_8(self):
+        tiling = obj("Data2DTransformation", rotation=(1, struct.pack("<f", 0.5)))
+        fill = written(migrate(obj("DataActionFill", uid=42, uvTransformation=tiling), load("9", "8.1"), registry=False))
+        self.assertEqual(tree(fill.objects("uvTransformation0")[0]), tree(tiling))
+        self.assertEqual(fill.objects("uvTransformation1")[0].number("rotation"), 0)
 
     def test_values_the_target_knows_stay(self):
         for uid in (25, 125, 200, 999):

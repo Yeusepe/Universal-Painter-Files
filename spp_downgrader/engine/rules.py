@@ -223,7 +223,7 @@ def _split_tonemapping(tweaks):
 
 
 def project(obj, step, lost_fields, unknown_types):
-    """Keep the fields that the target's version of each type has, in its order."""
+    """Give each object the fields that the target's version of its type has, in its order."""
     for field in obj.fields:
         for child in field.objects:
             project(child, step, lost_fields, unknown_types)
@@ -237,7 +237,15 @@ def project(obj, step, lost_fields, unknown_types):
             kept.append(field)
         else:
             lost_fields[f"{obj.type}.{field.name}"] += 1
-    obj.fields = sorted(kept, key=lambda field: known.index(field.name))
     present = {field.name for field in kept}
-    if missing := [f"{obj.type}.{name}" for name in step.required.get(obj.type, ()) if name not in present]:
-        raise ValueError("The target needs values that the project does not have: " + ", ".join(missing))
+    kept.extend(_default(name, *value) for name, value in step.defaults.get(obj.type, {}).items() if name not in present)
+    obj.fields = sorted(kept, key=lambda field: known.index(field.name))
+
+
+def _default(name, code, value):
+    """A field as a profile spells it: hex for plain values, {type: fields} for objects."""
+    def build(item):
+        for type, fields in (item or {}).items():
+            return Object(type, [_default(name, *field) for name, field in fields.items()])
+    return Field(name, code, bytes.fromhex(value) if isinstance(value, str)
+                 else list(map(build, value)) if code in ARRAYS else build(value))

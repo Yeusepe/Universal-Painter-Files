@@ -1,4 +1,16 @@
 {
   "_comment": "Drop only the incompatible 3D-stroke STRUCTS (DataStroke3D + its keyframe DataStroke3DKey -- v11's keyframe uses 'pressure' not opacity/size). KEEP DataEmitterStroke3D: it's an entity (uid) whose members are all v11-valid AND it's a SINGLE-object field DataBrushStamp.stampsEmitter -- dropping the type removes that required field -> v11 null-derefs. strokes3D arrays just go empty.",
-  "blacklist": ["DataStroke3D", "DataStroke3DKey"]
+  "blacklist": ["DataStroke3D", "DataStroke3DKey"],
+
+  "_comment_defaults": "Fields that the target needs and no source has, as [primitive code, hex value]. Objects are {type: fields}. Older post effects, all switched off.",
+  "defaults": {
+    "DataPostEffectsParameters": {
+      "colorCorrection": [18, {"DataColorCorrectionParameters": {"bias": [1, "00000000"], "brightness": [1, "0000803f"], "contrast": [1, "0000803f"], "enable": [10, "00"], "grayscale": [10, "00"], "negative": [10, "00"], "saturation": [1, "0000803f"], "sepiaToneRatio": [1, "00000000"], "temperatureInKelvins": [1, "0020cb45"], "temperatureLuminance": [1, "0000803f"], "uid": [12, "0e00000000000000"], "whiteBalanceInKelvins": [1, "0020cb45"], "whiteBalanceLuminance": [1, "0000803f"]}}],
+      "dofParameters": [18, {"DataDOFParameters": {"enable": [10, "00"], "uid": [12, "0c00000000000000"]}}],
+      "glareParameters": [18, {"DataGlareParameters": {"enable": [10, "00"], "luminance": [1, "0000803f"], "remapFactor": [1, "00004040"], "shape": [9, "07000000"], "threshold": [1, "6666663f"], "uid": [12, "0f00000000000000"]}}],
+      "lensDistortion": [18, {"DataLensDistortionParameters": {"edgeRoundness": [1, "cdcc4c3d"], "edgeSmoothness": [1, "0000803f"], "enable": [10, "00"], "fovInDeg": [1, "00003442"], "power": [1, "0000803f"], "uid": [12, "1200000000000000"]}}],
+      "toneMapParameters": [18, {"DataToneMappingParameters": {"ditherOffsetScale": [1, "00000000"], "ditherOffsetScaleAuto": [10, "ff"], "enable": [10, "00"], "exposure": [1, "0000803f"], "functionIndex": [9, "00000000"], "gamma": [1, "0000803f"], "mappingFactor": [1, "00000042"], "uid": [12, "0d00000000000000"]}}],
+      "vignette": [18, {"DataVignetteParameters": {"enable": [10, "00"], "fovDependence": [1, "cdcccc3d"], "strength": [1, "cdcc4c3e"], "uid": [12, "1100000000000000"]}}]
+    }
+  }
 }

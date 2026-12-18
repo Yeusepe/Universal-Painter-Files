@@ -2,8 +2,24 @@
   "_comment": "Dict types present in v9 but absent from v8.1, confirmed by compatibility testing. v8.1 rejects unknown types ('Invalid dict type ...'), so drop them on the v9->v8.1 step. RULE: drop each type at the boundary where its feature DISAPPEARS. DataSourceVectorial vanishes at v10->v9 (lives in v10_to_v9.overrides), NOT here -- otherwise a v9 target leaks it.",
   "blacklist": ["BakingTemplate", "BakingDefinitionTemplate", "DataEmitterStroke3D"],
 
-  "_comment_schema_add": "DataActionSmudge is absent from the sample corpus; this member set follows the older stroke-action family. Another action's sampled values are not defaults. Observed schema members alone do not establish requiredness; preserve source values and leave absent values unresolved pending target evidence.",
+  "_comment_schema_add": "No sample uses the smudge tool, so DataActionSmudge gets the fields of the older paint and eraser actions.",
   "schema_add": {
     "DataActionSmudge": ["brush", "channelTypes", "enabled", "opacity", "projDuplicates", "projMatrix", "projSamplingWrap", "selection", "sourceStencil", "sourceTransparent", "stampBlendingMode", "stencilPostBlending", "strokes", "tags", "uid"]
-  }
+  },
+
+  "_comment_defaults": "Fields that the target needs and no source has, as [primitive code, hex value]. Objects are {type: fields}. Values of native Painter 8.1 projects. uvTransformation0 is the only one that they change, and newer versions call it uvTransformation.",
+  "defaults": {
+    "BakingDefinition": {
+      "bakerId": [16, "474c4d617042616b65724d616e616765722e4e6f726d616c46726f6d44657461696c"]
+    },
+    "BakingMaterials": {
+      "parameters": [18, null],
+      "usageBakerTable": [18, {"BakingUsageBakerTable": {"uid": [12, "0200000000000000"], "usageBakerAssoc": [19, [{"BakingUsageBakerAssoc": {"bakerId": [16, "474c4d617042616b65724d616e616765722e4e6f726d616c46726f6d44657461696c"], "enabled": [10, "ff"], "uid": [12, "0300000000000000"], "usage": [9, "0600000000000000"]}}, {"BakingUsageBakerAssoc": {"bakerId": [16, "474c4d617042616b65724d616e616765722e4e6f726d616c5753"], "enabled": [10, "ff"], "uid": [12, "0400000000000000"], "usage": [9, "0300000000000000"]}}, {"BakingUsageBakerAssoc": {"bakerId": [16, "474c4d617042616b65724d616e616765722e436f6c6f7246726f6d44657461696c"], "enabled": [10, "ff"], "uid": [12, "0500000000000000"], "usage": [9, "0000000000000000"]}}, {"BakingUsageBakerAssoc": {"bakerId": [16, "474c4d617042616b65724d616e616765722e414f46726f6d44657461696c"], "enabled": [10, "ff"], "uid": [12, "0600000000000000"], "usage": [9, "0100000000000000"]}}, {"BakingUsageBakerAssoc": {"bakerId": [16, "474c4d617042616b65724d616e616765722e4375727661747572653146726f6d44657461696c"], "enabled": [10, "ff"], "uid": [12, "0700000000000000"], "usage": [9, "0200000000000000"]}}, {"BakingUsageBakerAssoc": {"bakerId": [16, "474c4d617042616b65724d616e616765722e506f736974696f6e"], "enabled": [10, "ff"], "uid": [12, "0800000000000000"], "usage": [9, "0400000000000000"]}}, {"BakingUsageBakerAssoc": {"bakerId": [16, "474c4d617042616b65724d616e616765722e546869636b6e65737346726f6d44657461696c"], "enabled": [10, "ff"], "uid": [12, "0900000000000000"], "usage": [9, "0500000000000000"]}}, {"BakingUsageBakerAssoc": {"bakerId": [16, "474c4d617042616b65724d616e616765722e48656967687446726f6d44657461696c"], "enabled": [10, "00"], "uid": [12, "0a00000000000000"], "usage": [9, "0700000000000000"]}}, {"BakingUsageBakerAssoc": {"bakerId": [16, "474c4d617042616b65724d616e616765722e42656e744e6f726d616c7346726f6d44657461696c"], "enabled": [10, "00"], "uid": [12, "0b00000000000000"], "usage": [9, "0800000000000000"]}}, {"BakingUsageBakerAssoc": {"bakerId": [16, "474c4d617042616b65724d616e616765722e4d61736b46726f6d44657461696c"], "enabled": [10, "00"], "uid": [12, "0c00000000000000"], "usage": [9, "0900000000000000"]}}]]}}]
+    },
+    "DataActionFill": {
+      "uvTransformation1": [18, {"Data2DTransformation": {"GUIPivot": [2, "0000003f0000003f"], "GUIScaleRatioLocked": [10, "ff"], "rotation": [1, "00000000"], "scaleFactors": [2, "0000803f0000803f"], "scaleMode": [9, "0000000000000000"], "scalePhysicalSize": [2, "0000204100002041"], "translation": [2, "0000000000000000"]}}]
+    }
+  },
+
+  "field_rename": { "DataActionFill.uvTransformation": "uvTransformation0" }
 }
