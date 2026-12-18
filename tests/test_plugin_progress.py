@@ -23,6 +23,7 @@ package = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = package
 SPEC.loader.exec_module(package)
 progress = importlib.import_module("progress_plugin_lib.progress")
+dialogs = importlib.import_module("progress_plugin_lib.dialogs")
 
 
 @unittest.skipIf(QtCore is None, "Install PySide6-Essentials or PySide2 for plugin Qt checks")
@@ -62,6 +63,19 @@ class PluginProgressTests(unittest.TestCase):
     def assert_stopped(self):
         self.assertTrue(self.finished)
         self.assertEqual(self.states[-1], QtCore.QProcess.NotRunning)
+
+    def test_a_long_list_of_losses_does_not_push_the_buttons_off_the_screen(self):
+        fields = [f"paint/document.bin: DataChannel.field{i} is absent from the target schema." for i in range(70)]
+        plan = dict(source_version="12.1", target_version="8.1", lost_features=["Symmetry will be reset.", *fields])
+        shown = []
+        with mock.patch.object(dialogs, "_exec", side_effect=lambda box: shown.append((box.text(), box.detailedText()))
+                               or QtWidgets.QMessageBox.Ok):
+            self.assertTrue(dialogs.confirm_lossy(plan))
+        (text, details), = shown
+        self.assertIn("Symmetry will be reset.", text)
+        self.assertIn("70 smaller changes", text)
+        self.assertNotIn("field0", text)
+        self.assertEqual(details.splitlines(), fields)
 
     def test_progress_json_environment_and_event_processing_survive_normal_completion(self):
         pulses = []

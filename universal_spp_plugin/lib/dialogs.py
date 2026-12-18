@@ -1,5 +1,6 @@
 """Qt dialogs for the plugin. PySide imported lazily (PySide6 on newer Painter,
 PySide2 on older) so the module can be imported anywhere; UI calls only run in Painter."""
+import re
 
 
 def _qt():
@@ -78,7 +79,12 @@ def confirm_lossy(plan):
         items.append("Some fallback areas will be flattened: " + ", ".join(editable_loss))
     if not items:
         items.append("Some unsupported data may be changed.")
-    bullets = "\n".join(f"  - {f}" for f in items)
+    # The converter also lists every single field, as "dataset: what happens to it". A project has
+    # dozens of those, and a message box that long pushes its buttons off the screen.
+    fields = [item for item in items if re.match(r"[\w.*-]+/\S+: ", item)]
+    bullets = "\n".join(f"  - {f}" for f in items if f not in fields)
+    if fields:
+        bullets += f"\n  - {len(fields)} smaller changes, listed under the details."
     text = (
         f"This project was saved in Substance Painter v{plan.get('source_revision') or plan['source_version']}, "
         f"and will be converted to v{plan['target_version']}.\n\n"
@@ -90,6 +96,8 @@ def confirm_lossy(plan):
     box.setIcon(QtWidgets.QMessageBox.Warning)
     box.setWindowTitle("Lossy conversion")
     box.setText(text)
+    if fields:
+        box.setDetailedText("\n".join(fields))
     box.setStandardButtons(QtWidgets.QMessageBox.Ok | QtWidgets.QMessageBox.Cancel)
     box.button(QtWidgets.QMessageBox.Ok).setText("Continue")
     ok = _exec(box) == QtWidgets.QMessageBox.Ok

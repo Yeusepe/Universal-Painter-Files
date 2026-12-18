@@ -225,6 +225,27 @@ class PluginUpdateTests(unittest.TestCase):
         self.assertEqual(saved["skipped_version"], "0.1.16")
         self.assertEqual(len(self.requests), 2)
 
+    def test_a_double_clicked_project_opens_once_the_window_is_up(self):
+        """Painter 8.1 has no event for that, newer versions do."""
+        for event in (True, False):
+            with self.subTest(event=event):
+                if not event:
+                    del self.plugin.sp_event.GraphicalUserInterfaceStarted
+                self.plugin.sp_ui.add_menu = self.plugin.sp_ui.add_action = mock.Mock()
+                self.plugin.runner, self.plugin._prune_cache = mock.Mock(), mock.Mock()
+                self.plugin._handled_launch, self.plugin._open_path = False, mock.Mock()
+                self.plugin._launch_uspp_arg = lambda: "clicked.uspp"
+                self.window.hide()
+                self.plugin.start_plugin()
+                self.app.processEvents()
+                self.plugin._open_path.assert_not_called()
+                self.window.show()
+                if event:
+                    self.plugin.sp_event.DISPATCHER.connect.call_args.args[1]()
+                self.wait_for(lambda: self.plugin._open_path.called)
+                self.plugin._open_path.assert_called_once_with("clicked.uspp")
+                self.plugin.close_plugin()
+
     def test_http_json_and_api_errors_restore_check_state(self):
         for mode in ("http", "invalid", "api-error"):
             with self.subTest(mode=mode), self.server():

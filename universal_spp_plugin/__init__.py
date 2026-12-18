@@ -458,13 +458,19 @@ def _on_gui_started(_evt=None):
 
 def _open_launch_if_gui_up():
     """Plugin reloaded while Painter is already running: the GUI-started event already fired,
-    so trigger off a visible main window instead (not visible during a fresh-launch load)."""
+    so trigger off a visible main window instead (not visible during a fresh-launch load).
+    Painter 8.1 never sends that event, so there we keep looking until the window is up."""
+    if _menu is None:
+        return
     try:
         mw = sp_ui.get_main_window()
         if mw is not None and mw.isVisible():
             _on_gui_started()
+            return
     except Exception:
         pass
+    if not hasattr(sp_event, "GraphicalUserInterfaceStarted"):
+        QtCore.QTimer.singleShot(500, _open_launch_if_gui_up)
 
 
 # ------------------------------------------------------------------- handlers
@@ -891,7 +897,8 @@ def start_plugin():
     except Exception as e:
         _log(f"association setup skipped: {e}")
     try:
-        sp_event.DISPATCHER.connect(sp_event.GraphicalUserInterfaceStarted, _on_gui_started)
+        if hasattr(sp_event, "GraphicalUserInterfaceStarted"):
+            sp_event.DISPATCHER.connect(sp_event.GraphicalUserInterfaceStarted, _on_gui_started)
         QtCore.QTimer.singleShot(0, _open_launch_if_gui_up)
     except Exception as e:
         _log(f"launch-arg handler setup failed: {e}")
