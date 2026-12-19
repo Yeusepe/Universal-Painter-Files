@@ -124,11 +124,11 @@ class _Writer:
 
     def _dataset(self, parent, name, tree):
         path, data = tree["path"], None
+        if path.startswith("texture-cache") and (self.conversion or path not in self.archive.datasets):
+            return  # Painter crashes on the cache of another version, and computes it again when there is none.
         self.written += 1
         progress(0.05 + 0.92 * self.written / len(self.archive.datasets), "Writing  " + path.rsplit("/", 1)[-1])
         if self.conversion:
-            if path.startswith("texture-cache"):
-                return  # It belongs to the unconverted project. Painter crashes on it, and computes it again without.
             name = self.conversion.profile.dataset(path).rsplit("/", 1)[-1]
             data = self.conversion.data(path)
         payload, saved = self.archive.payload(path), self.archive.datasets.get(path, {})
