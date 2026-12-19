@@ -60,21 +60,22 @@ class EngineArchiveTests(unittest.TestCase):
             self.assertTrue(plan["lossy"])
             self.assertTrue(any("OpenPBR" in feature for feature in plan["lost_features"]))
 
-    def test_shaders_only_use_what_painter_8_has(self):
+    def test_shaders_only_use_what_the_target_has(self):
         sys.path.insert(0, str(ROOT / "spp_downgrader"))
         from engine import shaders
         source = (b"import lib-alpha-test.glsl\nvoid shade(V2F inputs) {\n"
                   b"  color1Output(vec4(getAbsorptionColor(tex, inputs.sparse_coord), 1.0));\n}\n")
-        older = shaders.convert(source, 8).decode()
+        older = shaders.convert(source, (9, 0, 0)).decode()
         self.assertEqual(older.splitlines()[0], "import lib-alpha.glsl")
-        self.assertIn("vec3 getAbsorptionColor(", older)
-        self.assertIn("void color1Output(", older)
-        self.assertLess(older.index("vec3 getAbsorptionColor("), older.index("void shade("))
-        self.assertIsNone(shaders.convert(source, 10))
-        fallback = shaders.convert(b"import lib-openpbr-common.glsl\n", 8)
+        self.assertIn("void uspp_color1Output(", older)
+        self.assertLess(older.index("vec3 uspp_getAbsorptionColor("), older.index("void shade("))
+        # Painter 9.1 has these functions, and refuses a shader that defines them again.
+        self.assertNotRegex(older, r"\b(color1Output|getAbsorptionColor)\(")
+        self.assertIsNone(shaders.convert(source, (9, 1, 0)))
+        fallback = shaders.convert(b"import lib-openpbr-common.glsl\n", (8, 1, 0))
         self.assertIn(b"import lib-alpha.glsl", fallback)
         self.assertNotIn(b"lib-alpha-test", fallback)
-        self.assertEqual(shaders.convert(b"import lib-openpbr-common.glsl\n", 10), shaders.LEGACY_OPENPBR)
+        self.assertEqual(shaders.convert(b"import lib-openpbr-common.glsl\n"), shaders.LEGACY_OPENPBR)
 
     def test_the_plan_is_only_json_when_the_conversion_warns(self):
         sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "spp_downgrader")]
@@ -94,7 +95,7 @@ class EngineArchiveTests(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)["direction"], "downgrade")
         self.assertIn("empty projection matrix", result.stderr)
 
-    def test_images_that_painter_8_cannot_read_are_announced(self):
+    def test_images_that_painter_cannot_read_are_announced(self):
         sys.path.insert(0, str(ROOT / "spp_downgrader"))
         from engine import losses
         from engine.archive import Archive as EngineArchive
@@ -108,9 +109,10 @@ class EngineArchiveTests(unittest.TestCase):
                 for at, data in enumerate(names.values()):
                     zf.writestr(f"payloads/{at}", data)
             with EngineArchive(str(source)) as archive:
-                message, = losses.unreadable_images(archive, "8.1")
-                self.assertTrue(message.startswith("1 baked maps"), message)
-                self.assertEqual(losses.unreadable_images(archive, "9"), [])
+                for target in ("8.1", "9"):
+                    message, = losses.unreadable_images(archive, target)
+                    self.assertTrue(message.startswith("1 baked maps"), message)
+                self.assertEqual(losses.unreadable_images(archive, "9.1"), [])
 
     def test_sdk_reads_real_packer_output_from_synthetic_hdf5(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -7,12 +7,13 @@ OPENPBR_LOSS = (
     "OpenPBR-specific shading and appearance controls are lost."
 )
 
-# Functions of Painter 11's shader library, written with the behaviour of Painter 10.
-STUBS = {"usesSSSScatteringColorChannel": "bool usesSSSScatteringColorChannel() { return false; }"}
-# Painter 8 also has no absorption, and its alpha library has another name.
-STUBS_8 = STUBS | {
-    "getAbsorptionColor": "vec3 getAbsorptionColor(SamplerSparse map, SparseCoord coord) { return vec3(1.0); }",
-    "color1Output": "void color1Output(vec4 color) {}"}
+# Functions of Painter 11's shader library, written with the behaviour of Painter 10. They get names of their own,
+# so the project also works in a version that has the function.
+STUBS = {"usesSSSScatteringColorChannel": "bool uspp_usesSSSScatteringColorChannel() { return false; }"}
+# Before 9.1 there is no absorption either, and the alpha library has another name, which newer versions still know.
+STUBS_9_0 = STUBS | {
+    "getAbsorptionColor": "vec3 uspp_getAbsorptionColor(SamplerSparse map, SparseCoord coord) { return vec3(1.0); }",
+    "color1Output": "void uspp_color1Output(vec4 color) {}"}
 
 
 def is_shader(dataset):
@@ -24,7 +25,7 @@ def uses_openpbr(data):
     return re.search(rb"^\s*import\s+lib-openpbr-[\w-]+\.glsl\b", source, re.M) is not None
 
 
-def convert(data, major=10):
+def convert(data, version=(10, 0)):
     """The shader for Painter 10 or older, or None when it needs no change."""
     openpbr = uses_openpbr(data)
     if openpbr:
@@ -33,9 +34,13 @@ def convert(data, major=10):
         original = (LEGACY_OPENPBR if openpbr else data).decode("utf-8")
     except UnicodeDecodeError:
         return None
-    text = original.replace("import lib-alpha-test.glsl", "import lib-alpha.glsl") if major < 9 else original
-    stubs = [stub for name, stub in (STUBS_8 if major < 9 else STUBS).items()
-             if f"{name}(" in text and not re.search(rf"\b(bool|void|float|vec3) {name}", text)]
+    old = tuple(version) < (9, 1)
+    text = original.replace("import lib-alpha-test.glsl", "import lib-alpha.glsl") if old else original
+    stubs = []
+    for name, stub in (STUBS_9_0 if old else STUBS).items():
+        if f"{name}(" in text and not re.search(rf"\b(bool|void|float|vec3) {name}", text):
+            text = re.sub(rf"\b{name}\(", f"uspp_{name}(", text)
+            stubs.append(stub)
     if not stubs:
         return text.encode() if openpbr or text != original else None
     lines = text.split("\n")

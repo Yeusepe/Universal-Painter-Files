@@ -32,7 +32,7 @@ class _Conversion:
     """Everything that changes for an older version."""
 
     def __init__(self, archive, profile, target):
-        self.archive, self.profile = archive, profile
+        self.archive, self.profile, self.painter = archive, profile, version_key(target)
         self.version, self.inline = version_key(profile.target), not profile.registry
         self.unreadable_graphs = self._unreadable_graphs()
         self.bitmaps = {}
@@ -91,7 +91,7 @@ class _Conversion:
         if dataset == settings.DATASET:
             return settings.write_version(self.archive.data(dataset), self.version, inline=self.inline)
         if self.inline and shaders.is_shader(dataset):
-            return shaders.convert(self.archive.data(dataset), self.version[0])
+            return shaders.convert(self.archive.data(dataset), self.painter)
         if self.archive.is_hbo(dataset):
             try:
                 migration = Migration(dataset, self.archive.data(dataset), self.profile,

@@ -19,12 +19,12 @@ def _message(rules, name):
 
 
 def unreadable_images(archive, target):
-    """Newer versions store large baked maps as JPEG 2000. Painter 8 cannot decode that and shows them empty."""
-    if version_key(target)[0] > 8:
+    """Newer versions store large baked maps as JPEG 2000. Painter cannot decode that before 9.1, and shows them empty."""
+    if version_key(target) >= (9, 1, 0):
         return []
     count = sum(name.startswith("resources/") and "/.alg_meta/" not in name and _is_jpeg_2000(archive, name)
                 for name in archive.datasets)
-    return [f"{count} baked maps or images are stored in a format that Painter 8 cannot read. "
+    return [f"{count} baked maps or images are stored in a format that Painter cannot read before version 9.1. "
             "They will be empty until you bake or import them again."] if count else []
 
 
