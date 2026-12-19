@@ -47,7 +47,8 @@ class Step:
         self.rules = rules
         self.source, self.target = str(rules.get("from")), str(rules.get("to"))
         self.registry = rules.get("target_format") == "registry"
-        self.schema = rules.get("schema") or (read_json(rules["schema_file"]) if "schema_file" in rules else {})
+        self.schema = rules.get("schema") or (
+            read_json("common_types.json") | read_json(rules["schema_file"]) if "schema_file" in rules else {})
         self.schema = self.schema | rules.get("schema_add", {})
         self.defaults = rules.get("defaults", {})
         self.blacklist = set(rules.get("blacklist", ()))

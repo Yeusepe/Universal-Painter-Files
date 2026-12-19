@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "spp_downgrader"))
 from engine import capture_plan  # noqa: E402
 from engine.capture_plan import LAYER, MASK, STACK  # noqa: E402
-from engine.profile import Profile, Step  # noqa: E402
+from engine.profile import Profile, Step, load  # noqa: E402
 from test_hbo import obj  # noqa: E402
 
 SCHEMA = dict.fromkeys((
@@ -49,6 +49,12 @@ class CapturePlanTests(unittest.TestCase):
         self.assertEqual(plan(obj("DataLayerColor", actions=actions(obj("DataBrushStamp"), obj("DataActionOld"))),
                               type_rename={"DataActionOld": "DataActionNew"}), [])
         self.assertEqual(plan(obj("DataDocument", bloom=obj("DataBloomParametersV2")), "DataBloomParametersV2"), [])
+
+    def test_every_version_has_anchors_and_references(self):
+        layer = obj("DataLayerColor", uid=10, actions=actions(fill(obj("DataSourceReference", uid=21))),
+                    maskActions=actions(obj("DataActionAnchor", uid=40)))
+        for target in ("12.1", "12", "11", "10", "9", "8.1"):
+            self.assertEqual(capture_plan.plan(document(layer), load("12.2", target), "paint/document.bin", target), [], target)
 
     def test_a_mask_is_captured_once_for_all_its_features(self):
         layer = obj("DataLayerColor", uid=10, maskActions=actions(

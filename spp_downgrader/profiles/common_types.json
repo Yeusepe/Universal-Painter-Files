@@ -1,0 +1,6 @@
+{
+  "_comment": "Types that Painter 8.1 and every newer version have, but that no sample project uses. Painter 8.1 names them in its program, and the fields are those of a Painter 12.2 project.",
+  "DataActionAnchor": ["channelTypes", "enabled", "label", "selection", "tags", "uid"],
+  "DataReference": ["bindings", "source", "sourceLabel", "uid"],
+  "DataSourceReference": ["alphaMatte", "channelTypes", "levels", "mode", "opacity", "reference", "uid"]
+}

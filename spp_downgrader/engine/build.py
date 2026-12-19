@@ -43,6 +43,11 @@ class _Conversion:
                 root = hbo.read(archive.data(dataset))[0]
                 requests |= {request["id"]: request for request in capture_plan.plan(root, profile, dataset, target)}
         requests = needed_requests(archive.captures, requests.values())
+        captured = {asset.get("request_id") for asset in archive.captures["assets"]}
+        missing = [request for request in requests if request["id"] not in captured]
+        if missing:  # The plugin announced this, and the rest of the project is still worth having.
+            print(f"Warning: {len(missing)} raster fallback(s) are missing; the features they replace may open blank.")
+            requests = [request for request in requests if request not in missing]
         self.captures = Captures(requests, self._prepare(requests))
 
     def _prepare(self, requests):
@@ -57,8 +62,6 @@ class _Conversion:
             if member not in self.bitmaps:
                 self.bitmaps[member] = Bitmap(self.archive.read(member), asset.get("sha256") or asset["request_id"])
             prepared[asset["request_id"]].append(asset | {"url": self.bitmaps[member].url})
-        if not all(prepared.values()):
-            raise ValueError("Required raster captures are missing")
         return prepared
 
     def _unreadable_graphs(self):

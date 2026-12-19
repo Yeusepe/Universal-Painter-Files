@@ -83,6 +83,8 @@ def _legacy_decal(obj):
     projection, view = obj.field("projectionMatrix"), obj.field("viewMatrix")
     if not obj.field("color"):
         obj.set("color", 3, struct.pack("<3f", 1, 1, 1))
+    if obj.number("viewType") == 0:
+        obj.set("projViewInvMatrix", 14, bytes(64))  # Made in the 2D view, which has no camera.
     if not obj.field("projViewInvMatrix"):
         try:
             if not projection or not view:
@@ -100,6 +102,13 @@ def _legacy_decal(obj):
             inverse = bytes(64)
         obj.set("projViewInvMatrix", 14, inverse)
     obj.fields = [field for field in obj.fields if field.name not in ("projectionMatrix", "viewMatrix")]
+
+
+def _fill_color(obj, step):
+    """Before 12.2 every hit of a polygon fill has the color. Since then the fill has it, in its sources."""
+    color = next((source.field("color") for source in obj.objects("sources") if source.type == "DataSourceUniform"), None)
+    for hit in obj.objects("hits") if color else ():
+        hit.set("color", color.code, color.value)
 
 
 def _all_channels(obj):
@@ -165,7 +174,7 @@ def _baking(obj, step):
                 value.code, value.value = code, bytes([any(value.value)]) if code == 10 else value.value
 
 
-SPECIAL = {"DataActionPaint": _paint, "DataActionStencil": _stencil, "DataDocument": _document, "BakingTweakList": _baking,
+SPECIAL = {"DataActionDecal": _fill_color, "DataActionPaint": _paint, "DataActionStencil": _stencil, "DataDocument": _document, "BakingTweakList": _baking,
            "DataSourceText": _resolution, "DataSourceVectorial": _resolution}
 
 

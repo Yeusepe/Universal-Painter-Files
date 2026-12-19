@@ -15,7 +15,7 @@
       "sssScatteringUsesTranslucency": "The subsurface-scattering 'use translucency' option will be reset."
     },
     "patterns": [
-      { "match": "DataDecalHit*.*", "message": "Newer decal selection and collision controls will be removed; missing legacy hit colors use white. Check polygon fills and decal appearance after conversion." },
+      { "match": "DataDecalHit*.*", "message": "Newer decal selection and collision controls will be removed. Polygon fills keep a plain color, and fills with a texture become white." },
       { "match": "*ParametersV2", "message": "Newer post-processing effects (bloom, depth of field, color correction & grading, glare, lens flare, vignette, sharpen, tone mapping, film grain, chromatic aberration) will be reset to the older version's defaults." },
       { "match": "Baking*", "message": "Mesh-map baking setup introduced in newer versions will be removed — you may need to re-bake on the older version." },
       { "match": "DataTweak*", "message": "Some material / effect parameters that use data types added in newer versions will be dropped." }

@@ -9,6 +9,7 @@
   raster-plan project.spp -o plan.json                        list the pixels to capture before packing
 """
 import argparse
+import contextlib
 import json
 from pathlib import Path
 import sys
@@ -69,7 +70,8 @@ def cmd_plan(args):
             return 2
         target = profile.version_label(args.target)
         kind, steps, supported = direction(archive.version, target)
-        lost, requests, errors = find_losses(archive, steps, target) if steps else ([], [], [])
+        with contextlib.redirect_stdout(sys.stderr):  # Only the JSON goes to the plugin.
+            lost, requests, errors = find_losses(archive, steps, target) if steps else ([], [], [])
         captures = summarize(archive.captures, requests) if steps else {
             "raster_required": False, "raster_available": False, "missing_raster_fallbacks": [], "editable_loss": []}
         print(json.dumps({

@@ -25,7 +25,7 @@ def unreadable_images(archive, target):
     count = sum(name.startswith("resources/") and "/.alg_meta/" not in name and _is_jpeg_2000(archive, name)
                 for name in archive.datasets)
     return [f"{count} baked maps or images are stored in a format that Painter 8 cannot read. "
-            "They will be empty until you bake the mesh maps again."] if count else []
+            "They will be empty until you bake or import them again."] if count else []
 
 
 def _is_jpeg_2000(archive, name):

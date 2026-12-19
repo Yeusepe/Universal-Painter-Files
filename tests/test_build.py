@@ -70,11 +70,17 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(file[settings.DATASET][()].tobytes(), settings_bytes((10, 0, 0), (10, 0, 0)))
 
     def test_every_capture_must_be_a_png_in_the_archive(self):
-        for assets in ([], [{"request_id": "other"}], [{"request_id": "a", "archive_path": None}], [{"request_id": "a", "mime": "image/jpeg"}]):
+        for assets in ([{"request_id": "a", "archive_path": None}], [{"request_id": "a", "mime": "image/jpeg"}]):
             with self.subTest(assets=assets), self.assertRaisesRegex(ValueError, "[Rr]equired raster capture"):
                 self.conversion(self.captured(assets))
-        with self.assertRaisesRegex(ValueError, "missing"):
-            self.conversion(self.captured([{"request_id": "a"}], ("a", "b")))
+
+    def test_a_missing_capture_does_not_stop_the_conversion(self):
+        """Painter projects that were never saved as universal files have none."""
+        for assets, requests, kept in (([], ("a",), []), ([{"request_id": "other"}], ("a",), []), ([{"request_id": "a"}], ("a", "b"), ["a"])):
+            with self.subTest(assets=assets), contextlib.redirect_stdout(io.StringIO()) as said:
+                captures = self.conversion(self.captured(assets, requests)).captures
+                self.assertEqual([request["id"] for request in captures.requests], kept)
+                self.assertIn("1 raster fallback(s) are missing", said.getvalue())
 
     def test_captures_are_for_their_target_and_older_versions(self):
         path = self.captured([{"request_id": "a"}])
@@ -100,9 +106,7 @@ class BuildTests(unittest.TestCase):
         root = obj("DataDocument", materials=[obj("DataMaterial", uid=5, stacks=[obj(
             "DataMaterialStack", uid=6, stack=obj("DataStackLayers", uid=7, items=[layer("DataActionFancy")]))])])
         path, output = self.archive(**{DOCUMENT: hbo.write(root, True, 91)}), self.base / "old.spp"
-        with self.assertRaisesRegex(ValueError, "missing"):
-            build(path, output, profile=load("12.1", "10"), target="10")
-        self.assertFalse(output.exists())
+        build(path, output, profile=load("12.1", "10"), target="10")
         with Archive(path) as archive:
             from engine.capture_plan import plan
             request, = plan(hbo.read(archive.data(DOCUMENT))[0], load("12.1", "10"), DOCUMENT, "10")

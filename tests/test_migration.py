@@ -164,6 +164,23 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(decal.field("projViewInvMatrix").value, bytes(64))
         self.assertIn("Warning", said.call_args.args[0])
 
+    def test_painter_8_gets_an_empty_template_in_place_of_a_newer_one(self):
+        materials = obj("BakingMaterials", uid=1, materialTemplate=obj("BakingTemplate", uid=2))
+        new = written(migrate(materials, load("9", "8.1"), registry=False))
+        self.assertEqual((new.field("materialTemplate").code, new.objects("materialTemplate")), (18, []))
+
+    def test_a_polygon_fill_keeps_its_color(self):
+        black, zero = struct.pack("<3f", 0, 0, 0), struct.pack("<16f", *([float("nan")] * 16))
+        hit = obj("DataDecalHitRect", uid=3, viewType=(9, bytes(4)), projectionMatrix=(14, zero), viewMatrix=(14, zero))
+        fill = obj("DataActionDecal", uid=1, hits=[hit], sources=[obj("DataSourceUniform", uid=2, color=(3, black))])
+        for target in ("12.1", "8.1"):
+            with self.subTest(target=target), mock.patch("builtins.print") as said:
+                new = written(migrate(fill, load("12.2", target)))
+                hit, = new.objects("hits")
+                self.assertEqual((hit.field("color").value, hit.field("projViewInvMatrix").value), (black, bytes(64)))
+                self.assertIsNone(new.field("sources"))
+                said.assert_not_called()  # A fill made in the 2D view has no matrix to lose.
+
     def test_tonemapping_bounds_split_without_sharing_a_uid(self):
         bounds = obj("DataTweakFloat2", identifier="Height.TonemappingBounds", uid=5, value=(6, struct.pack("<2f", 1, 2)))
         tweaks = written(migrate(obj("BakingTweakList", tweaks=[bounds, obj("DataTweakInt", identifier="Other", uid=6)]), {})).objects("tweaks")

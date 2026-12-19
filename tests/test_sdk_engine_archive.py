@@ -76,6 +76,24 @@ class EngineArchiveTests(unittest.TestCase):
         self.assertNotIn(b"lib-alpha-test", fallback)
         self.assertEqual(shaders.convert(b"import lib-openpbr-common.glsl\n", 10), shaders.LEGACY_OPENPBR)
 
+    def test_the_plan_is_only_json_when_the_conversion_warns(self):
+        sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "spp_downgrader")]
+        from engine import hbo
+        from test_hbo import obj
+        from test_project_versions import settings_bytes
+        hit = obj("DataDecalHitRect", uid=3, projectionMatrix=(14, bytes(64)), viewMatrix=(14, bytes(64)))
+        with tempfile.TemporaryDirectory() as directory:
+            source, tool = Path(directory) / "fill.spp", str(ROOT / "spp_downgrader/uspp_tool.py")
+            with h5py.File(source, "w") as file:
+                for name, data in (("projectsettings.ini", settings_bytes((12, 2, 0), (12, 2, 0))), ("paint/document.bin", hbo.write(hit, True, 91))):
+                    file.create_dataset(name, data=np.frombuffer(data, "u1"))
+            packed = str(Path(directory) / "fill.uspp")
+            subprocess.run([sys.executable, tool, "pack", str(source), "-o", packed], check=True, capture_output=True, timeout=30)
+            result = subprocess.run([sys.executable, tool, "plan", "--uspp", packed, "--target", "12"],
+                                    capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(json.loads(result.stdout)["direction"], "downgrade")
+        self.assertIn("empty projection matrix", result.stderr)
+
     def test_images_that_painter_8_cannot_read_are_announced(self):
         sys.path.insert(0, str(ROOT / "spp_downgrader"))
         from engine import losses
