@@ -89,7 +89,7 @@ def _run_with_progress(parent, title, argv, env_extra=None, *, timeout_ms=120_00
             if line:
                 stderr_log.append(line)
 
-    def on_finished(code, status):
+    def on_finished(code, _status=None):
         on_read_stdout()
         on_read_stderr()
         stdout_buf["s"] += stdout_decoder.decode(b"", final=True)
@@ -100,7 +100,7 @@ def _run_with_progress(parent, title, argv, env_extra=None, *, timeout_ms=120_00
         if stderr_buf["s"]:
             stderr_log.append(stderr_buf["s"].rstrip("\r"))
             stderr_buf["s"] = ""
-        out["ok"] = not out["err"] and code == 0 and status == QtCore.QProcess.NormalExit
+        out["ok"] = not out["err"] and code == 0 and proc.exitStatus() == QtCore.QProcess.NormalExit
         diagnostic = stderr_log + stdout_log
         out["err"] = out["err"] or ("" if out["ok"] else ("\n".join(diagnostic[-10:]) or f"exited {code}"))
         deadline.stop()
@@ -117,8 +117,7 @@ def _run_with_progress(parent, title, argv, env_extra=None, *, timeout_ms=120_00
 
     proc.readyReadStandardOutput.connect(on_read_stdout)
     proc.readyReadStandardError.connect(on_read_stderr)
-    finished = proc.finished[int, QtCore.QProcess.ExitStatus]
-    finished.connect(on_finished)
+    proc.finished.connect(on_finished)  # Painter 11's Qt refuses to pick an overload by its types.
     proc.errorOccurred.connect(on_error)
     dlg.canceled.connect(lambda: stop("Converter cancelled."))
     deadline = QtCore.QTimer(dlg)
@@ -142,10 +141,10 @@ def _run_with_progress(parent, title, argv, env_extra=None, *, timeout_ms=120_00
             # Keep an unresponsive native process object alive without blocking Painter.
             proc.readyReadStandardOutput.disconnect(on_read_stdout)
             proc.readyReadStandardError.disconnect(on_read_stderr)
-            finished.disconnect(on_finished)
+            proc.finished.disconnect(on_finished)
             proc.errorOccurred.disconnect(on_error)
             proc.setParent(QtWidgets.QApplication.instance())
-            finished.connect(proc.deleteLater)
+            proc.finished.connect(proc.deleteLater)
             out["err"] += "\nConverter did not stop within five seconds."
         else:
             proc.deleteLater()
