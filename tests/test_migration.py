@@ -147,6 +147,11 @@ class MigrationTests(unittest.TestCase):
         for steps in (load("12.1", "12"), load("12.2", "12.1")):
             self.assertEqual(tree(written(migrate(point, steps))), tree(point))
 
+    def test_3d_strokes_keep_the_backup_points_that_painter_12_1_requires(self):
+        stroke = obj("DataStroke3D", uid=42, stickyBackupPoints=obj("DataStroke3DKey", uid=43), stickyState=1, unknownToAll=1)
+        new, = [item for item in hbo.walk(written(migrate(stroke, load("12.2", "12.1")))) if item.type == "DataStroke3D"]
+        self.assertEqual({field.name for field in new.fields}, {"uid", "stickyBackupPoints", "stickyState"})
+
     def test_stencil_paint_becomes_projection_paint(self):
         matrix = struct.pack("<16f", *range(16))
         paint = written(migrate(obj("DataActionStencil", stencilMatrix=(14, matrix)), {}))

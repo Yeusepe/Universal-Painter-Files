@@ -665,6 +665,8 @@
   "label",
   "points",
   "randomSeed",
+  "stickyBackupPoints",
+  "stickyState",
   "uid"
  ],
  "DataStroke3DKey": [
