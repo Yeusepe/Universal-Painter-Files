@@ -10,6 +10,12 @@
   "uid",
   "usage"
  ],
+ "BakingDefinitionTemplate": [
+  "enabled",
+  "parameters",
+  "uid",
+  "usage"
+ ],
  "BakingMaterial": [
   "definitions",
   "enabled",
@@ -42,6 +48,12 @@
   "displayNormals",
   "normalsSize",
   "skewmapOverlay",
+  "uid"
+ ],
+ "BakingTemplate": [
+  "commonParameters",
+  "definitions",
+  "detailParameters",
   "uid"
  ],
  "BakingTweakList": [
@@ -95,6 +107,32 @@
   "scalePhysicalSize",
   "translation"
  ],
+ "DataActionDecal": [
+  "channelTypes",
+  "enabled",
+  "hits",
+  "selection",
+  "tags",
+  "uid"
+ ],
+ "DataActionEraser": [
+  "brush",
+  "changeFlags",
+  "channelTypes",
+  "enabled",
+  "eraseMode",
+  "opacity",
+  "projMatrix",
+  "projSamplingWrap",
+  "selection",
+  "sourceStencil",
+  "sourceTransparent",
+  "stampBlendingMode",
+  "strokes",
+  "strokes3D",
+  "tags",
+  "uid"
+ ],
  "DataActionFill": [
   "backfaceCulling",
   "backfaceCullingAngle",
@@ -126,6 +164,27 @@
   "uvTransferChannel",
   "uvTransformation"
  ],
+ "DataActionFilterLevels": [
+  "channelTypes",
+  "enabled",
+  "label",
+  "levels",
+  "selection",
+  "tags",
+  "uid"
+ ],
+ "DataActionFilterProcedural": [
+  "channelTypes",
+  "enabled",
+  "inputMask",
+  "inputs",
+  "label",
+  "perChannelBlending",
+  "procedural",
+  "selection",
+  "tags",
+  "uid"
+ ],
  "DataActionGroup": [
   "channelTypes",
   "enabled",
@@ -153,6 +212,10 @@
   "strokes3D",
   "tags",
   "uid"
+ ],
+ "DataAdditionalMap": [
+  "urlToBitmapRes",
+  "usage"
  ],
  "DataBitmap": [
   "alphaType",
@@ -241,6 +304,17 @@
   "maxRadius",
   "uid"
  ],
+ "DataDecalHitPunctual": [
+  "color",
+  "duplicateCount",
+  "duplicateMatrix",
+  "granularity",
+  "paintThrough",
+  "position",
+  "projViewInvMatrix",
+  "uid",
+  "viewType"
+ ],
  "DataDocument": [
   "colorManagementACE",
   "colorManagementOCIO",
@@ -265,6 +339,39 @@
   "rotation",
   "rotationJitter",
   "spacing",
+  "uid"
+ ],
+ "DataEmitterStroke3D": [
+  "followPath",
+  "positionJitter",
+  "positionJitterBothAxes",
+  "positionJitterDistribution",
+  "pressureFlowEnabled",
+  "pressureFlowMinimum",
+  "pressureSizeEnabled",
+  "pressureSizeMinimum",
+  "rotation",
+  "rotationJitter",
+  "spacing",
+  "tolerance",
+  "uid",
+  "upVector"
+ ],
+ "DataExportChannel": [
+  "channelSrc",
+  "mapId",
+  "mapIdType"
+ ],
+ "DataExportMap": [
+  "bitdepth",
+  "channels",
+  "dithering",
+  "fileformat",
+  "path",
+  "uid"
+ ],
+ "DataExportPreset": [
+  "maps",
   "uid"
  ],
  "DataFilmGrainParametersV2": [
@@ -329,6 +436,46 @@
   "perChannelBlending",
   "uid"
  ],
+ "DataLayerGroup": [
+  "GUIcollapsedState",
+  "actions",
+  "colorTag",
+  "enabled",
+  "enabledGeometryMask",
+  "enabledMeshDefault",
+  "enabledMeshList",
+  "enabledUVTileDefault",
+  "enabledUVTileList",
+  "explicitPersistentCachePin",
+  "gammaCompensation",
+  "geometryMaskType",
+  "label",
+  "maskActions",
+  "maskEnabled",
+  "maskInitial",
+  "perChannelBlending",
+  "subStack",
+  "uid"
+ ],
+ "DataLayerInstance": [
+  "colorTag",
+  "enabled",
+  "enabledGeometryMask",
+  "enabledMeshDefault",
+  "enabledMeshList",
+  "enabledUVTileDefault",
+  "enabledUVTileList",
+  "explicitPersistentCachePin",
+  "gammaCompensation",
+  "geometryMaskType",
+  "label",
+  "maskActions",
+  "maskEnabled",
+  "maskInitial",
+  "model",
+  "perChannelBlending",
+  "uid"
+ ],
  "DataLayerState": [
   "layerUid",
   "maskSelected"
@@ -350,6 +497,15 @@
   "uid",
   "uniqueGhosts",
   "vignetting"
+ ],
+ "DataLevels": [
+  "clamp",
+  "gamma",
+  "inputMaximum",
+  "inputMinimum",
+  "outputMaximum",
+  "outputMinimum",
+  "uid"
  ],
  "DataMaterial": [
   "additionalAmbientOcclusionMapBlending",
@@ -404,6 +560,21 @@
   "uid",
   "urlToSbsRes"
  ],
+ "DataProceduralInput": [
+  "channelType",
+  "identifier",
+  "identifierAlpha",
+  "main",
+  "workflowACE",
+  "workflowLegacy",
+  "workflowOCIO"
+ ],
+ "DataProceduralInputsSource": [
+  "input",
+  "inputColorProfile",
+  "source",
+  "uid"
+ ],
  "DataProceduralOutput": [
   "channelTypes",
   "identifier",
@@ -424,6 +595,12 @@
   "radius",
   "uid"
  ],
+ "DataSourceBitmap": [
+  "bitmap",
+  "channelTypes",
+  "opacity",
+  "uid"
+ ],
  "DataSourceProcedural": [
   "channelTypes",
   "mode",
@@ -436,11 +613,43 @@
   "strokeWires",
   "uid"
  ],
+ "DataSourceText": [
+  "autoPadding",
+  "autoSize",
+  "backgroundColor",
+  "backgroundOpacity",
+  "channelTypes",
+  "foregroundColor",
+  "horizontalAlignment",
+  "letterSpacing",
+  "lineSpacing",
+  "offset",
+  "opacity",
+  "resolutionOverride",
+  "size",
+  "text",
+  "uid",
+  "urlToFontRes",
+  "verticalAlignment"
+ ],
  "DataSourceUniform": [
   "channelTypes",
   "color",
   "opacity",
   "uid"
+ ],
+ "DataSourceVectorial": [
+  "artBoardId",
+  "channelTypes",
+  "colorSpaceOverride",
+  "fitToSquare",
+  "manualViewRectOverride",
+  "opacity",
+  "resolutionOverride",
+  "subsetId",
+  "uid",
+  "urlToVectorialRes",
+  "viewRectOverride"
  ],
  "DataStackActions": [
   "items",
@@ -474,6 +683,22 @@
   "uid",
   "viewMatrix",
   "viewType"
+ ],
+ "DataStroke3D": [
+  "duplicateCount",
+  "duplicateMatrix",
+  "isClosed",
+  "label",
+  "points",
+  "randomSeed",
+  "uid"
+ ],
+ "DataStroke3DKey": [
+  "normal",
+  "opacity",
+  "position",
+  "size",
+  "type"
  ],
  "DataStrokeKey": [
   "position",
@@ -688,179 +913,5 @@
   "symmetrySettings",
   "toolPreview",
   "uid"
- ],
- "BakingDefinitionTemplate": [
-  "enabled",
-  "parameters",
-  "uid",
-  "usage"
- ],
- "BakingTemplate": [
-  "commonParameters",
-  "definitions",
-  "detailParameters",
-  "uid"
- ],
- "DataActionEraser": [
-  "brush",
-  "changeFlags",
-  "channelTypes",
-  "enabled",
-  "eraseMode",
-  "opacity",
-  "projMatrix",
-  "projSamplingWrap",
-  "selection",
-  "sourceStencil",
-  "sourceTransparent",
-  "stampBlendingMode",
-  "strokes",
-  "strokes3D",
-  "tags",
-  "uid"
- ],
- "DataActionFilterLevels": [
-  "channelTypes",
-  "enabled",
-  "label",
-  "levels",
-  "selection",
-  "tags",
-  "uid"
- ],
- "DataAdditionalMap": [
-  "urlToBitmapRes",
-  "usage"
- ],
- "DataLayerGroup": [
-  "GUIcollapsedState",
-  "actions",
-  "colorTag",
-  "enabled",
-  "enabledGeometryMask",
-  "enabledMeshDefault",
-  "enabledMeshList",
-  "enabledUVTileDefault",
-  "enabledUVTileList",
-  "explicitPersistentCachePin",
-  "gammaCompensation",
-  "geometryMaskType",
-  "label",
-  "maskActions",
-  "maskEnabled",
-  "maskInitial",
-  "perChannelBlending",
-  "subStack",
-  "uid"
- ],
- "DataLevels": [
-  "clamp",
-  "gamma",
-  "inputMaximum",
-  "inputMinimum",
-  "outputMaximum",
-  "outputMinimum",
-  "uid"
- ],
- "DataProceduralInput": [
-  "channelType",
-  "identifier",
-  "identifierAlpha",
-  "main",
-  "workflowACE",
-  "workflowLegacy",
-  "workflowOCIO"
- ],
- "DataProceduralInputsSource": [
-  "input",
-  "inputColorProfile",
-  "source",
-  "uid"
- ],
- "DataSourceBitmap": [
-  "bitmap",
-  "channelTypes",
-  "opacity",
-  "uid"
- ],
- "DataActionDecal": [
-  "channelTypes",
-  "enabled",
-  "hits",
-  "selection",
-  "tags",
-  "uid"
- ],
- "DataActionFilterProcedural": [
-  "channelTypes",
-  "enabled",
-  "inputMask",
-  "inputs",
-  "label",
-  "perChannelBlending",
-  "procedural",
-  "selection",
-  "tags",
-  "uid"
- ],
- "DataDecalHitPunctual": [
-  "color",
-  "duplicateCount",
-  "duplicateMatrix",
-  "granularity",
-  "paintThrough",
-  "position",
-  "projViewInvMatrix",
-  "uid",
-  "viewType"
- ],
- "DataExportChannel": [
-  "channelSrc",
-  "mapId",
-  "mapIdType"
- ],
- "DataExportMap": [
-  "bitdepth",
-  "channels",
-  "dithering",
-  "fileformat",
-  "path",
-  "uid"
- ],
- "DataExportPreset": [
-  "maps",
-  "uid"
- ],
- "DataStroke3D": [
-  "duplicateCount",
-  "duplicateMatrix",
-  "isClosed",
-  "label",
-  "points",
-  "randomSeed",
-  "uid"
- ],
- "DataStroke3DKey": [
-  "normal",
-  "opacity",
-  "position",
-  "size",
-  "type"
- ],
- "DataEmitterStroke3D": [
-  "followPath",
-  "positionJitter",
-  "positionJitterBothAxes",
-  "positionJitterDistribution",
-  "pressureFlowEnabled",
-  "pressureFlowMinimum",
-  "pressureSizeEnabled",
-  "pressureSizeMinimum",
-  "rotation",
-  "rotationJitter",
-  "spacing",
-  "tolerance",
-  "uid",
-  "upVector"
  ]
 }

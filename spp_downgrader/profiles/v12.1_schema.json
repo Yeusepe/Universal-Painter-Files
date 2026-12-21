@@ -481,6 +481,25 @@
   "subStack",
   "uid"
  ],
+ "DataLayerInstance": [
+  "colorTag",
+  "enabled",
+  "enabledGeometryMask",
+  "enabledMeshDefault",
+  "enabledMeshList",
+  "enabledUVTileDefault",
+  "enabledUVTileList",
+  "explicitPersistentCachePin",
+  "gammaCompensation",
+  "geometryMaskType",
+  "label",
+  "maskActions",
+  "maskEnabled",
+  "maskInitial",
+  "model",
+  "perChannelBlending",
+  "uid"
+ ],
  "DataLayerState": [
   "layerUid",
   "maskSelected"
@@ -619,11 +638,43 @@
   "strokeWires",
   "uid"
  ],
+ "DataSourceText": [
+  "autoPadding",
+  "autoSize",
+  "backgroundColor",
+  "backgroundOpacity",
+  "channelTypes",
+  "foregroundColor",
+  "horizontalAlignment",
+  "letterSpacing",
+  "lineSpacing",
+  "offset",
+  "opacity",
+  "resolutionOverride",
+  "size",
+  "text",
+  "uid",
+  "urlToFontRes",
+  "verticalAlignment"
+ ],
  "DataSourceUniform": [
   "channelTypes",
   "color",
   "opacity",
   "uid"
+ ],
+ "DataSourceVectorial": [
+  "artBoardId",
+  "channelTypes",
+  "colorSpaceOverride",
+  "fitToSquare",
+  "manualViewRectOverride",
+  "opacity",
+  "resolutionOverride",
+  "subsetId",
+  "uid",
+  "urlToVectorialRes",
+  "viewRectOverride"
  ],
  "DataStackActions": [
   "items",
