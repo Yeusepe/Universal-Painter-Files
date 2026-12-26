@@ -740,5 +740,23 @@
   "identifier",
   "uid",
   "value"
+ ],
+ "DataLayerInstance": [
+  "colorTag",
+  "enabled",
+  "enabledGeometryMask",
+  "enabledMeshDefault",
+  "enabledMeshList",
+  "enabledUVTileDefault",
+  "enabledUVTileList",
+  "gammaCompensation",
+  "geometryMaskType",
+  "label",
+  "maskActions",
+  "maskEnabled",
+  "maskInitial",
+  "model",
+  "perChannelBlending",
+  "uid"
  ]
 }

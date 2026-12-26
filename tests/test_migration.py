@@ -92,8 +92,24 @@ class MigrationTests(unittest.TestCase):
             for type, fields in schema.items():
                 name = step.type_rename.get(type, type)
                 moved = {step.fields[type].get(field, {}).get("field_rename", field) for field in fields}
+                if "resolutionOverride" in fields:
+                    moved.add("manualResolutionOverride")  # A rule takes it out of the override.
                 lacking = set(step.schema.get(name, ())) - moved - step.defaults.get(name, {}).keys()
                 self.assertEqual(lacking, set(), f"{name}, {source} to {target}")
+
+    def test_layers_stay_editable_in_every_version_that_has_them(self):
+        """As seen in projects that Painter 10, 11, 12 and 12.1 saved themselves."""
+        for target in VERSIONS:
+            known = load("12.2", target).schema
+            for type in ("DataLayerInstance", "DataActionFilterCompareOp", "DataActionFilterColorSelection"):
+                self.assertIn(type, known, target)
+            for type in ("DataSourceText", "DataSourceVectorial"):
+                self.assertEqual(type in known, target not in ("9", "8.1"), f"{type} in {target}")
+
+    def test_a_compare_mask_keeps_its_channel(self):
+        mask = obj("DataActionFilterCompareOp", uid=42, layerChannel=(9, struct.pack("<i", 1)))
+        new = written(migrate(mask, load("12.1", "12")))
+        self.assertEqual((new.field("layerChannel").code, new.number("layerChannel")), (21, 1 << 1))
 
     def test_a_fill_keeps_its_tiling_in_painter_8(self):
         tiling = obj("Data2DTransformation", rotation=(1, struct.pack("<f", 0.5)))
