@@ -7,7 +7,10 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "spp_downgrader"))
 from engine.captures import Captures  # noqa: E402
+from engine.hbo import walk  # noqa: E402
+from engine.profile import load  # noqa: E402
 from test_hbo import obj, tree  # noqa: E402
+from test_migration import migrate  # noqa: E402
 
 DATASET = "paint/document.bin"
 
@@ -142,6 +145,18 @@ class CapturesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already contain the mask"):
             replace(root, "effect_overlay", asset("/a", channel_index=0))
         self.assertEqual(tree(root), before)
+
+    def test_new_layers_have_every_field_of_the_target(self):
+        """Painter 9 refuses a whole project over a fill without backfaceCulling."""
+        for target in ("12.1", "12", "11", "10", "9", "8.1"):
+            root = document()
+            self.assertEqual(replace(root, "full_stack_channel", asset("/a", channel_index=0), asset("/b", channel_index=1), stack_uid=900),
+                             {"texture sets": 1})
+            profile = load("12.2", target)
+            made = list(walk(layers_of(migrate(root, profile).root)[0]))
+            self.assertLessEqual({"DataLayerGroup", "DataLayerColor", "DataActionFill", "DataBitmap"}, {new.type for new in made})
+            for new in made:
+                self.assertEqual({field.name for field in new.fields}, set(profile.schema[new.type]), f"{new.type} in {target}")
 
 
 if __name__ == "__main__":

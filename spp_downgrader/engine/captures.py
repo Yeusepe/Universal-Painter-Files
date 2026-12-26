@@ -16,12 +16,21 @@ CHANNELS = {"basecolor": 0, "basecolour": 0, "base": 0, "diffuse": 0, "height": 
 CHANNELS |= {f"user{index}": LEGACY_USER + index for index in range(USERS)}
 LABELS = {0: "Base Color", 1: "Height", 7: "Roughness", 13: "Metallic", 22: "Normal"}
 LABELS |= {LEGACY_USER + index: f"User{index}" for index in range(USERS)}
-CODES = {"actions": 18, "alphaType": 9, "bitmap": 18, "colorTag": 9, "enabled": 10, "enabledGeometryMask": 10,
-         "enabledMeshDefault": 10, "enabledMeshList": 17, "enabledUVTileDefault": 10, "enabledUVTileList": 17,
-         "filtering": 9, "gammaCompensation": 10, "geometryMaskType": 9, "GUIcollapsedState": 10, "items": 19, "label": 16,
-         "maskActions": 18, "maskEnabled": 10, "maskInitial": 9, "opacity": 1, "perChannelBlending": 17, "projection": 9,
-         "sources": 19, "subStack": 18, "uid": 12, "urlToBitmapRes": 16, "value": 6}
-FORMATS = {1: "<f", 6: "<2i", 9: "<i", 10: "<B", 12: "<q"}
+CODES = {name: code for code, names in {
+    1: "backfaceCullingAngle backfaceCullingHardness cylinderCullingAngle depth depthCullingHardness opacity rotation sideHardness",
+    2: "GUIPivot positionUV scaleFactors scalePhysicalSize translation",
+    3: "dddEulerAngles dddPosition dddSize position3D tangentColumnNext tangentColumnPrev tangentRowNext tangentRowPrev",
+    6: "gridSize value",
+    9: "alphaType colorTag dddWrap filtering geometryMaskType main maskInitial projection scaleMode uvFlip uvSamplingWrap workflowLegacy",
+    10: "GUIScaleRatioLocked GUIcollapsedState backfaceCulling cylinderHideCaps depthCulling enabled enabledGeometryMask "
+        "enabledMeshDefault enabledUVTileDefault explicitPersistentCachePin gammaCompensation maskEnabled "
+        "physicalSizeBoundedByScaleFactors stickyState",
+    11: "changeFlags count tags uvTransferChannel", 12: "uid", 14: "matrix", 15: "selection",
+    16: "label urlToBitmapRes workflowACE workflowOCIO",
+    17: "enabledMeshList enabledUVTileList perChannelBlending stickyBackupVertices vertices",
+    18: "actions bitmap dddGrid maskActions subStack uvGrid", 19: "items sources",
+    20: "colorSpaceOverride symmetry uvTransformation"}.items() for name in names.split()}
+FORMATS = {1: "<f", 2: "<2f", 3: "<3f", 6: "<2i", 9: "<i", 10: "<B", 11: "<I", 12: "<q", 14: "<16f", 15: "<q"}
 
 
 def _new(type, channels=None, /, **values):
@@ -30,9 +39,20 @@ def _new(type, channels=None, /, **values):
     for name, value in values.items():
         code = CODES[name]
         if code in FORMATS:
-            value = struct.pack(FORMATS[code], *value if isinstance(value, tuple) else (value,))
+            value = struct.pack(FORMATS[code], *value if isinstance(value, (tuple, list)) else (value,))
         fields.append(Field(name, code, value.encode() if isinstance(value, str) else value))
     return Object(type, fields)
+
+
+def _flat_grid(uid):
+    """The warp grid of a fill that is not warped."""
+    def tangent(at, axis, step):
+        return tuple(step / 3 if index == axis and 0 <= at[axis] + step <= 2 else 0 for index in range(3))
+
+    return _new("DataGridDeformation", uid=uid, depth=0.1, gridSize=(3, 3), stickyBackupVertices=[], stickyState=False, vertices=[
+        _new("DataGridVertex", position3D=(x - 1, y - 1, 0), positionUV=(x / 2, y / 2),
+             tangentColumnNext=tangent((x, y), 0, 1), tangentColumnPrev=tangent((x, y), 0, -1),
+             tangentRowNext=tangent((x, y), 1, 1), tangentRowPrev=tangent((x, y), 1, -1)) for y in range(3) for x in range(3)])
 
 
 def _set(obj, **values):
@@ -158,7 +178,8 @@ class Captures:
         return _new(type, items=items, uid=next(self.uids))
 
     def _source(self, url, channel):
-        bitmap = _new("DataBitmap", uid=next(self.uids), alphaType=0, urlToBitmapRes=url)
+        automatic = _new("DataColorSpaceOverride", main=0, workflowACE="", workflowLegacy=0, workflowOCIO="")
+        bitmap = _new("DataBitmap", uid=next(self.uids), alphaType=0, colorSpaceOverride=automatic, urlToBitmapRes=url)
         return _new("DataSourceBitmap", self._channels(1 << channel), uid=next(self.uids), opacity=1, bitmap=bitmap)
 
     def _fill(self, label, assets):
@@ -168,8 +189,16 @@ class Captures:
         return images and self._fill_with([self._source(*image) for image in images], mask, label)
 
     def _fill_with(self, sources, mask, label):
+        """A plain UV fill with every field of Painter 12.2, as Painter refuses a project that lacks one of its own."""
+        placing = _new("Data2DTransformation", GUIPivot=(.5, .5), GUIScaleRatioLocked=True, physicalSizeBoundedByScaleFactors=False,
+                       rotation=0, scaleFactors=(1, 1), scaleMode=0, scalePhysicalSize=(10, 10), translation=(0, 0))
+        symmetry = _new("DataSymmetry", count=0, enabled=False, uvFlip=0, matrix=[float(at % 5 == 0) for at in range(16)])
         return _new("DataActionFill", self._channels(mask), uid=next(self.uids), enabled=True, filtering=2, projection=0,
-                    label=label, sources=sources)
+                    label=label, sources=sources, uvTransformation=placing, symmetry=symmetry, dddGrid=_flat_grid(next(self.uids)),
+                    uvGrid=None, uvSamplingWrap=3, uvTransferChannel=0, dddEulerAngles=(0, 0, 0), dddPosition=(0, 0, 0),
+                    dddSize=(1, 1, 1), dddWrap=1, backfaceCulling=False, backfaceCullingAngle=.5, backfaceCullingHardness=.5,
+                    cylinderCullingAngle=1, cylinderHideCaps=False, depthCulling=True, depthCullingHardness=.75, sideHardness=.5,
+                    perChannelBlending=[], selection=0, tags=0, changeFlags=1)
 
     def _mask(self, url):
         return self._stack([self._fill_with([self._source(url, 0)], 0, "Universal SPP raster mask")])
@@ -179,7 +208,8 @@ class Captures:
         boxes = [] if tile is None else [_new("DataInt2Box", value=((tile - 1001) % 10, (tile - 1001) // 10))]
         return dict(colorTag=0, enabled=True, enabledGeometryMask=True, enabledMeshDefault=True, enabledMeshList=[],
                     enabledUVTileDefault=tile is None, enabledUVTileList=boxes, gammaCompensation=False, geometryMaskType=0,
-                    label=label, maskEnabled=True, maskInitial=1, perChannelBlending=[], uid=next(self.uids))
+                    label=label, maskEnabled=True, maskInitial=1, perChannelBlending=[], uid=next(self.uids),
+                    explicitPersistentCachePin=False)
 
     def _layer(self, label, tile, assets, mask=None):
         label = label if tile is None else f"{label} {tile}"

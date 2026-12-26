@@ -38,7 +38,7 @@ def convert(data, version=(10, 0)):
     text = original.replace("import lib-alpha-test.glsl", "import lib-alpha.glsl") if old else original
     stubs = []
     for name, stub in (STUBS_9_0 if old else STUBS).items():
-        if f"{name}(" in text and not re.search(rf"\b(bool|void|float|vec3) {name}", text):
+        if re.search(rf"\b{name}\(", text) and not re.search(rf"\b(bool|void|float|vec3) {name}", text):
             text = re.sub(rf"\b{name}\(", f"uspp_{name}(", text)
             stubs.append(stub)
     if not stubs:

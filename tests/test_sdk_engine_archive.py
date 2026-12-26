@@ -72,6 +72,7 @@ class EngineArchiveTests(unittest.TestCase):
         # Painter 9.1 has these functions, and refuses a shader that defines them again.
         self.assertNotRegex(older, r"\b(color1Output|getAbsorptionColor)\(")
         self.assertIsNone(shaders.convert(source, (9, 1, 0)))
+        self.assertIsNone(shaders.convert(older.encode(), (9, 0, 0)), "converting again changes nothing")
         fallback = shaders.convert(b"import lib-openpbr-common.glsl\n", (8, 1, 0))
         self.assertIn(b"import lib-alpha.glsl", fallback)
         self.assertNotIn(b"lib-alpha-test", fallback)
