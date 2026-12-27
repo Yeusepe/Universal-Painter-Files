@@ -712,5 +712,18 @@
   "model",
   "perChannelBlending",
   "uid"
+ ],
+ "DataActionFilterColorSelection": [
+  "channelTypes",
+  "enabled",
+  "hardness",
+  "label",
+  "outputColor",
+  "selectedColors",
+  "selection",
+  "sourceBitmap",
+  "tags",
+  "tolerance",
+  "uid"
  ]
 }
