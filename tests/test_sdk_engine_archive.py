@@ -96,25 +96,6 @@ class EngineArchiveTests(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)["direction"], "downgrade")
         self.assertIn("empty projection matrix", result.stderr)
 
-    def test_images_that_painter_cannot_read_are_announced(self):
-        sys.path.insert(0, str(ROOT / "spp_downgrader"))
-        from engine import losses
-        from engine.archive import Archive as EngineArchive
-        jpeg = b"\0\0\0\x0c" + b"header" * 9 + b"\0\0\0\x0cjP  \r\n\x87\n"
-        with tempfile.TemporaryDirectory() as directory:
-            source = Path(directory) / "images.uspp"
-            names = {"resources/map": jpeg, "resources/plain.image": b"\0\0\0\x0clz4", "resources/.alg_meta/map": jpeg}
-            with zipfile.ZipFile(source, "w") as zf:
-                zf.writestr("manifest.json", json.dumps({"format_version": 2, "created_version": {"major": 12, "minor": 1}}))
-                zf.writestr("datasets.json", json.dumps({name: {"data_file": f"payloads/{at}"} for at, name in enumerate(names)}))
-                for at, data in enumerate(names.values()):
-                    zf.writestr(f"payloads/{at}", data)
-            with EngineArchive(str(source)) as archive:
-                for target in ("8.1", "9"):
-                    message, = losses.unreadable_images(archive, target)
-                    self.assertTrue(message.startswith("1 baked maps"), message)
-                self.assertEqual(losses.unreadable_images(archive, "9.1"), [])
-
     def test_sdk_reads_real_packer_output_from_synthetic_hdf5(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)

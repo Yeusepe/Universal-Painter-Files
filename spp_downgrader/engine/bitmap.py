@@ -26,7 +26,7 @@ def _texts(texts):
     return struct.pack(">I", len(texts)) + b"".join(map(_text, texts))
 
 
-def _map(**values):
+def write_map(**values):
     """A Qt map of variants, given as (Qt type number, value)."""
     out = struct.pack(">I", len(values))
     for name, (kind, value) in values.items():
@@ -40,6 +40,31 @@ def _map(**values):
             value = struct.pack(">I", len(value)) + value
         out += _text(name) + struct.pack(">IB", kind, 0) + value
     return out
+
+
+def read_map(data):
+    """The map at the start of data as write_map takes it, and the bytes after it."""
+    at, values = 4, {}
+
+    def take(form):
+        nonlocal at
+        at += struct.calcsize(form)
+        return struct.unpack_from(form, data, at - struct.calcsize(form))[0]
+
+    def text():
+        size = take(">I")
+        return take(f">{size}s").decode("utf-16-be")
+
+    for _ in range(int.from_bytes(data[:4], "big")):
+        name, kind, _ = text(), take(">I"), take("B")
+        if kind not in (2, 3, 4, 5, 10):
+            raise ValueError(f"{name} has an unknown type")
+        values[name] = kind, text() if kind == 10 else take(">i" if kind < 4 else ">q")
+    return values, data[at:]
+
+
+def compress(image, level=9):
+    return lz4.block.compress(image.tobytes(), mode="high_compression", compression=level, store_size=False)
 
 
 def pixels(png):
@@ -61,12 +86,11 @@ def painter_image(png):
     image = pixels(png)
     height, width = image.shape[:2]
     name, flags, alpha = ("BGRA8", 0, 2) if image.itemsize == 1 else ("LUM16", 2, 2) if image.ndim == 2 else ("RGBA16", 0, 1)
-    raw = image.tobytes()
-    packed = lz4.block.compress(raw, mode="high_compression", compression=9, store_size=False)
+    packed = compress(image)
     color_profile = {"ICCdataSize": (3, 0)} if name == "BGRA8" else {}
-    return _map(width=(3, width), version=(10, "v2"), pitch=(4, len(raw) // height), height=(3, height), format=(10, name),
-                flags=(3, flags), dataSizeRaw=(5, len(raw)), dataSizeLZ4=(5, len(packed)), compression=(10, "lz4"),
-                colorSpace=(2, 0), alphaFormat=(2, alpha), **color_profile) + packed
+    return write_map(width=(3, width), version=(10, "v2"), pitch=(4, image.nbytes // height), height=(3, height),
+                     format=(10, name), flags=(3, flags), dataSizeRaw=(5, image.nbytes), dataSizeLZ4=(5, len(packed)),
+                     compression=(10, "lz4"), colorSpace=(2, 0), alphaFormat=(2, alpha), **color_profile) + packed
 
 
 class Bitmap:
@@ -78,8 +102,8 @@ class Bitmap:
         self.url = f"/Universal SPP Raster {name}?version={self.token}"
 
     def store(self, file):
-        meta = _map(local_unversioned_keys=(11, []), relative_shelf_path=(10, "/"), resource_usage=(5, 16),
-                    resource_version=(12, self.token.encode())) + META_END
+        meta = write_map(local_unversioned_keys=(11, []), relative_shelf_path=(10, "/"), resource_usage=(5, 16),
+                         resource_version=(12, self.token.encode())) + META_END
         _store(file.require_group("resources"), self.token, self.data)
         _store(file.require_group("resources/.alg_meta"), self.token, meta)
         contents = read_toc(file[TOC][()].tobytes()) if TOC in file else {}

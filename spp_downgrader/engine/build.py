@@ -2,11 +2,12 @@
 import io
 import os
 from pathlib import Path
+import struct
 import tempfile
 
 import h5py
 
-from . import capture_plan, hbo, native, progress, settings, shaders
+from . import capture_plan, hbo, jpeg2000, native, progress, settings, shaders
 from .archive import Archive, needed_requests, replacing
 from .bitmap import Bitmap, checksum
 from .captures import Captures
@@ -92,6 +93,11 @@ class _Conversion:
             return settings.write_version(self.archive.data(dataset), self.version, inline=self.inline)
         if self.inline and shaders.is_shader(dataset):
             return shaders.convert(self.archive.data(dataset), self.painter)
+        if self.painter < (9, 1) and dataset.startswith("resources/") and "/.alg_meta/" not in dataset:
+            try:
+                return jpeg2000.convert(self.archive.data(dataset))
+            except (KeyError, RuntimeError, ValueError, struct.error) as problem:
+                print(f"Warning: {dataset} will be empty until you bake or import it again: {problem}")
         if self.archive.is_hbo(dataset):
             try:
                 migration = Migration(dataset, self.archive.data(dataset), self.profile,

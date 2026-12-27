@@ -9,6 +9,11 @@ in [the bundled library](universal_spp_plugin/lib/_vendor/packaging/LICENSE).
 These licensed library files are separate from the independently written
 Painter interoperability code described below.
 
+The built converter also contains
+[pylibjpeg-openjpeg](https://pypi.org/project/pylibjpeg-openjpeg/) (MIT) with the
+OpenJPEG library (BSD-2-Clause), which reads JPEG 2000 images. Both license texts
+are in the converter's `_internal/pylibjpeg_openjpeg-*.dist-info` folder.
+
 ## Unofficial project
 
 Universal SPP is an unofficial interoperability project. It is not affiliated

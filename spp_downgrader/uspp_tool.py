@@ -96,7 +96,6 @@ def find_losses(archive, steps, target):
     if not steps.registry and any(shaders.is_shader(name) and shaders.uses_openpbr(archive.data(name))
                                   for name in archive.datasets):
         lost.append(shaders.OPENPBR_LOSS)
-    lost += losses.unreadable_images(archive, target)
     for name in archive.datasets:
         if not archive.is_hbo(name):
             continue

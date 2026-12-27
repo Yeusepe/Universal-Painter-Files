@@ -2,7 +2,7 @@
 from fnmatch import fnmatchcase
 import re
 
-from .profile import read_json, version_key
+from .profile import read_json
 
 
 def _readable(name):
@@ -16,22 +16,6 @@ def _message(rules, name):
         return rules["exact"][name]
     fits = (pattern["message"] for pattern in rules.get("patterns", ()) if fnmatchcase(name, pattern["match"]))
     return next(fits, None) or rules["generic"].replace("{human}", _readable(name))
-
-
-def unreadable_images(archive, target):
-    """Newer versions store large baked maps as JPEG 2000. Painter cannot decode that before 9.1, and shows them empty."""
-    if version_key(target) >= (9, 1, 0):
-        return []
-    count = sum(name.startswith("resources/") and "/.alg_meta/" not in name and _is_jpeg_2000(archive, name)
-                for name in archive.datasets)
-    return [f"{count} baked maps or images are stored in a format that Painter cannot read before version 9.1. "
-            "They will be empty until you bake or import them again."] if count else []
-
-
-def _is_jpeg_2000(archive, name):
-    with archive.open(archive.payload(name)) as payload:
-        head = payload.read(1024)
-    return head.startswith(b"\0\0\0\x0c") and b"jP  \r\n\x87\n" in head
 
 
 def general_losses(profile):

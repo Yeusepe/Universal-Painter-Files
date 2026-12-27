@@ -212,7 +212,8 @@ universal_spp_plugin/bin/uspp_tool/uspp_tool.exe
 
 - Windows.
 - Python 3.11 or newer for source use.
-- Runtime Python packages: `h5py`, `numpy`, `mmh3`, `lz4`, `pyspng`.
+- Runtime Python packages: `h5py`, `numpy`, `mmh3`, `lz4`, `pyspng`,
+  `pylibjpeg-openjpeg`.
 - Maintainer and build packages: `pyinstaller`, `py7zr`, `minidump`.
 
 The plugin itself is a normal Painter Python plugin. It does not use admin
