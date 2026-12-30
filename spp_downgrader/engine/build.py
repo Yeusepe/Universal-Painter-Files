@@ -95,7 +95,8 @@ class _Conversion:
             return shaders.convert(self.archive.data(dataset), self.painter)
         if self.painter < (9, 1) and dataset.startswith("resources/") and "/.alg_meta/" not in dataset:
             try:
-                return jpeg2000.convert(self.archive.data(dataset))
+                if image := jpeg2000.convert(self.archive.data(dataset)):
+                    return image
             except (KeyError, RuntimeError, ValueError, struct.error) as problem:
                 print(f"Warning: {dataset} will be empty until you bake or import it again: {problem}")
         if self.archive.is_hbo(dataset):

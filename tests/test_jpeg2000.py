@@ -12,7 +12,7 @@ from openjpeg.utils import encode_array
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "spp_downgrader"))
-from engine import build, jpeg2000  # noqa: E402
+from engine import build, hbo, jpeg2000  # noqa: E402
 from engine.bitmap import read_map, write_map  # noqa: E402
 
 
@@ -67,6 +67,16 @@ class Jpeg2000Tests(unittest.TestCase):
             with mock.patch("sys.stdout", io.StringIO()) as output:
                 self.assertIsNone(conversion.data("resources/map"))
             self.assertIn("resources/map will be empty", output.getvalue())
+
+    def test_other_resources_are_still_converted(self):
+        preset = hbo.write(hbo.Object("DataExportPreset", []), True, 5)
+        conversion = object.__new__(build._Conversion)
+        conversion.painter, conversion.inline = (8, 1, 0), True
+        conversion.profile = conversion.unreadable_graphs = conversion.captures = None
+        conversion.archive = mock.Mock(**{"data.return_value": preset, "is_hbo.return_value": True})
+        with mock.patch.object(build, "Migration") as migration:
+            migration.return_value = mock.Mock(losses=[], **{"write.return_value": b"converted"})
+            self.assertEqual(conversion.data("resources/map"), b"converted")
 
     def test_only_painter_before_9_1_needs_it(self):
         gray = image(32, 32)
