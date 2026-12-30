@@ -8,8 +8,13 @@
   convert     project.spp --target 10 -o new.spp              pack and build at once
   raster-plan project.spp -o plan.json                        list the pixels to capture before packing
 """
+import multiprocessing
+
+multiprocessing.freeze_support()  # The bundled program starts itself again to convert images. This comes before slow imports.
+
 import argparse
 import contextlib
+import gc
 import json
 from pathlib import Path
 import sys
@@ -190,6 +195,7 @@ def main():
     command(cmd_convert, project, target, output, *captures, argument("--keep-uspp"))
     command(cmd_raster_plan, project, argument("--targets", default="all-lower"), argument("-o", "--output"))
     args = parser.parse_args()
+    gc.disable()  # It would search a million small objects again and again, and this process ends soon.
     sys.exit(args.run(args))
 
 

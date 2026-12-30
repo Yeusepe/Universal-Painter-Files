@@ -64,7 +64,7 @@ def read_map(data):
 
 
 def compress(image, level=9):
-    return lz4.block.compress(image.tobytes(), mode="high_compression", compression=level, store_size=False)
+    return lz4.block.compress(np.ascontiguousarray(image), mode="high_compression", compression=level, store_size=False)
 
 
 def pixels(png):

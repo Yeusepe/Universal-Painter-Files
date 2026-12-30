@@ -26,6 +26,8 @@ def build(source, output, *, profile=None, target=None):
             _Writer(archive, conversion).write(file)
             for bitmap in conversion.bitmaps.values() if conversion else ():
                 bitmap.store(file)
+        if conversion and conversion.images:
+            conversion.images.pool.shutdown()
     print(f"Created: {output} ({os.path.getsize(output) / 1024 / 1024:.2f} MB)")
 
 
@@ -36,6 +38,7 @@ class _Conversion:
         self.archive, self.profile, self.painter = archive, profile, version_key(target)
         self.version, self.inline = version_key(profile.target), not profile.registry
         self.unreadable_graphs = self._unreadable_graphs()
+        self.images = jpeg2000.Converter(archive) if self.painter < (9, 1) else None
         self.bitmaps = {}
         requests = {request["id"]: request for request in archive.captures["requests"]
                     if version_key(target) <= version_key(request.get("target") or target)}
@@ -93,9 +96,9 @@ class _Conversion:
             return settings.write_version(self.archive.data(dataset), self.version, inline=self.inline)
         if self.inline and shaders.is_shader(dataset):
             return shaders.convert(self.archive.data(dataset), self.painter)
-        if self.painter < (9, 1) and dataset.startswith("resources/") and "/.alg_meta/" not in dataset:
+        if self.images:
             try:
-                if image := jpeg2000.convert(self.archive.data(dataset)):
+                if image := self.images.convert(dataset):
                     return image
             except (KeyError, RuntimeError, ValueError, struct.error) as problem:
                 print(f"Warning: {dataset} will be empty until you bake or import it again: {problem}")

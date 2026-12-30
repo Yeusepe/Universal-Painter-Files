@@ -1,4 +1,5 @@
 """Painter before 9.1 cannot read JPEG 2000, so its images become LZ4 with the same pixels."""
+from concurrent.futures import BrokenExecutor, ThreadPoolExecutor
 import io
 from pathlib import Path
 import struct
@@ -34,6 +35,17 @@ def image(*shape):
     return np.random.default_rng(1).integers(0, 65536, shape, np.uint16)
 
 
+def converting(data, version):
+    """A conversion of a project with one resource, which uses threads because starting processes is slow."""
+    conversion = object.__new__(build._Conversion)
+    conversion.painter, conversion.inline = version, True
+    conversion.archive = mock.Mock(**{"datasets": ["resources/map"], "data.return_value": data, "is_hbo.return_value": False,
+                                      "start.return_value": data[:1024]})
+    with mock.patch.object(jpeg2000, "ProcessPoolExecutor", lambda workers, initializer: ThreadPoolExecutor(workers)):
+        conversion.images = jpeg2000.Converter(conversion.archive) if version < (9, 1) else None
+    return conversion
+
+
 class Jpeg2000Tests(unittest.TestCase):
     def check(self, data, expected):
         before, (after, packed) = read_map(data)[0], read_map(jpeg2000.convert(data))
@@ -61,30 +73,39 @@ class Jpeg2000Tests(unittest.TestCase):
         cases = [whole[:-200], stored("BGRA8", gray, [(0, 0, 32, 64, 0)]), stored("LUM16", gray, [(0, 0, 32, 32, 0)]),
                  stored("LUM16", gray, [(0, 0, 32, 64, 0)], width=(3, 64))]
         for data in cases:
-            conversion = object.__new__(build._Conversion)
-            conversion.painter, conversion.inline = (9, 0, 0), True
-            conversion.archive = mock.Mock(**{"data.return_value": data, "is_hbo.return_value": False})
+            conversion = converting(data, (9, 0, 0))
             with mock.patch("sys.stdout", io.StringIO()) as output:
                 self.assertIsNone(conversion.data("resources/map"))
             self.assertIn("resources/map will be empty", output.getvalue())
 
     def test_other_resources_are_still_converted(self):
         preset = hbo.write(hbo.Object("DataExportPreset", []), True, 5)
-        conversion = object.__new__(build._Conversion)
-        conversion.painter, conversion.inline = (8, 1, 0), True
+        conversion = converting(preset, (8, 1, 0))
+        conversion.archive.is_hbo.return_value = True
         conversion.profile = conversion.unreadable_graphs = conversion.captures = None
-        conversion.archive = mock.Mock(**{"data.return_value": preset, "is_hbo.return_value": True})
         with mock.patch.object(build, "Migration") as migration:
             migration.return_value = mock.Mock(losses=[], **{"write.return_value": b"converted"})
             self.assertEqual(conversion.data("resources/map"), b"converted")
 
     def test_only_painter_before_9_1_needs_it(self):
-        gray = image(32, 32)
+        data = stored("LUM16", image(32, 32), [(0, 0, 32, 32, 0)])
         for version, changed in (((8, 1, 0), True), ((9, 0, 1), True), ((9, 1, 0), False), ((12, 0, 0), False)):
-            conversion = object.__new__(build._Conversion)
-            conversion.painter, conversion.inline = version, True
-            conversion.archive = mock.Mock(**{"data.return_value": stored("LUM16", gray, [(0, 0, 32, 32, 0)]), "is_hbo.return_value": False})
-            self.assertEqual(conversion.data("resources/map") is not None, changed)
+            self.assertEqual(converting(data, version).data("resources/map") is not None, changed)
+
+    def test_every_dataset_gets_its_own_image_in_any_order(self):
+        images = {f"resources/{index}": stored("LUM16", image(32, 32) + index, [(0, 0, 32, 32, 0)]) for index in range(12)}
+        datasets = images | {"resources/other": b"text", "resources/.alg_meta/0": images["resources/0"]}
+        archive = mock.Mock(datasets=datasets, data=datasets.get, start=lambda name, size: datasets[name][:size])
+        converter = jpeg2000.Converter(archive)
+        self.addCleanup(converter.pool.shutdown)
+        for name in ("resources/5", *datasets):
+            self.assertEqual(converter.convert(name), jpeg2000.convert(images[name]) if name in images else None)
+
+    def test_without_other_processes_it_still_converts(self):
+        data = stored("LUM16", image(32, 32), [(0, 0, 32, 32, 0)])
+        conversion = converting(data, (8, 1, 0))
+        conversion.images.pool = mock.Mock(**{"submit.side_effect": BrokenExecutor()})
+        self.assertEqual(conversion.data("resources/map"), jpeg2000.convert(data))
 
 
 if __name__ == "__main__":

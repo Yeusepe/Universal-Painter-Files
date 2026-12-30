@@ -31,7 +31,7 @@ def tree(value):
         return value.type, [(field.name, field.code, tree(field.value)) for field in value.fields]
     if isinstance(value, Field):
         return value.code, tree(value.value)
-    return [tree(item) for item in value] if isinstance(value, list) else value
+    return [tree(item) for item in value] if isinstance(value, (list, hbo.Rows)) else value
 
 
 def text(value):

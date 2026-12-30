@@ -56,9 +56,12 @@ class Archive(zipfile.ZipFile):
     def data(self, dataset):
         return self.read(self.payload(dataset))
 
-    def is_hbo(self, dataset):
+    def start(self, dataset, size):
         with self.open(self.payload(dataset)) as payload:
-            return is_hbo(payload.read(4))
+            return payload.read(size)
+
+    def is_hbo(self, dataset):
+        return is_hbo(self.start(dataset, 4))
 
     @property
     def captures(self):

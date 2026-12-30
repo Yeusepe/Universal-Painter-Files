@@ -2,13 +2,14 @@
 
 The profiles say most of it. The functions here hold what a data file cannot say.
 """
+from functools import cache, partial
 import struct
 from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
 
 from .channels import MASK, WIDE_MASK, legacy_channel, narrow_mask
-from .hbo import ARRAYS, INLINE_SIZES, OBJECTS, REGISTRY_SIZES, STRING, Field, Object, walk
+from .hbo import ARRAYS, INLINE_SIZES, OBJECTS, REGISTRY_SIZES, STRING, Field, Object, family
 
 # An object cannot stand without these, so it goes when they do.
 NEEDED = {"DataProceduralInputsSource.source", "DataActionGroup.subStack", "BakingDefinitionTemplate.parameters",
@@ -16,9 +17,26 @@ NEEDED = {"DataProceduralInputsSource.source", "DataActionGroup.subStack", "Baki
           "DataActionSmudge.strokes3D", "DataStackActions.items"}
 
 
+@cache
+def concerns(step, shape):
+    """Whether a step can change objects with these fields. Most steps leave most objects as they are."""
+    type, members = shape
+    names, known = [name for name, _ in members], step.schema.get(type)
+    return (known is None or names != [name for name in known if name in names]
+            or type in step.fields or type in step.type_rename or type in SPECIAL or type.startswith("DataAction")
+            or not step.blacklist.isdisjoint([type, *names, *(f"{type}.{name}" for name in names)])
+            or any(code in step.primitive_retype for _, code in members)
+            or any(name not in names for name in step.defaults.get(type, ())))
+
+
+def _concerned(root, step):
+    wanted = partial(concerns, step)
+    return [obj for obj, _ in family(root, wanted) if wanted(obj.shape)]
+
+
 def convert(root, step, lost_items):
     """Rename and rewrite everything the target stores in another way."""
-    for obj in reversed(list(walk(root))):  # Objects inside others come first.
+    for obj in reversed(_concerned(root, step)):  # Objects inside others come first.
         changes = step.fields.get(obj.type, {})
         if changes.get("projectionMatrix", {}).get("field_value_transform") == {"op": "legacy_decal_projection"}:
             _legacy_decal(obj)
@@ -31,9 +49,8 @@ def convert(root, step, lost_items):
             _all_channels(obj)
         obj.type = step.type_rename.get(obj.type, obj.type)
         for field in obj.fields:
-            for item in [field, *(item for item in field.value if isinstance(item, Field))] if field.code in ARRAYS else [field]:
-                if item.code in step.primitive_retype:
-                    _retype(item, step.primitive_retype[item.code], step)
+            if field.code in step.primitive_retype:
+                _retype(field, step.primitive_retype[field.code], step)
 
 
 def _retype(field, code, step):
@@ -178,23 +195,31 @@ SPECIAL = {"DataActionDecal": _fill_color, "DataActionPaint": _paint, "DataActio
            "DataSourceText": _resolution, "DataSourceVectorial": _resolution}
 
 
-def prune(obj, step, unreadable_graphs=()):
-    """Remove what the target cannot read. Returns whether the object still makes sense."""
-    if unreadable_graphs and _graph(obj) in unreadable_graphs:
-        return False
+def prune(root, step, unreadable_graphs=()):
+    """Remove what the target cannot read, and the objects that make no sense without it."""
+    dropped, disturbed = set(), set()
+    for obj, parent in reversed(list(family(root, partial(concerns, step)))):
+        if (obj.type in step.blacklist or unreadable_graphs and _graph(obj) in unreadable_graphs
+                or (obj in disturbed or concerns(step, obj.shape)) and not _prune(obj, step, dropped)):
+            dropped.add(obj)
+            disturbed.add(parent)
+
+
+def _prune(obj, step, dropped):
+    """Returns whether the object still makes sense."""
     kept = []
     for field in obj.fields:
         key = f"{obj.type}.{field.name}"
         if field.name in step.blacklist or key in step.blacklist:
             continue
-        objects = field.objects
-        dropped = {id(item) for item in objects if item.type in step.blacklist or not prune(item, step, unreadable_graphs)}
-        if dropped:
-            if len(dropped) == (len(field.value) if field.code in ARRAYS else 1) and key in NEEDED:
+        items = field.value if isinstance(field.value, list) else [field.value]
+        left = [item for item in items if item not in dropped]
+        if len(left) < len(items):
+            if not left and key in NEEDED:
                 return False
             if field.code not in ARRAYS:
                 continue
-            field.value = [item for item in field.value if id(item) not in dropped]
+            field.value = left
         if key == "BakingTweakList.tweaks":
             _split_tonemapping(field)
         kept.append(field)
@@ -231,24 +256,19 @@ def _split_tonemapping(tweaks):
         used.add(uid.number)
 
 
-def project(obj, step, lost_fields, unknown_types):
+def project(root, step, lost_fields, unknown_types):
     """Give each object the fields that the target's version of its type has, in its order."""
-    for field in obj.fields:
-        for child in field.objects:
-            project(child, step, lost_fields, unknown_types)
-    known = step.schema.get(obj.type)
-    if known is None:
-        unknown_types[obj.type] += 1
-        return
-    kept = []
-    for field in obj.fields:
-        if field.name in known:
-            kept.append(field)
-        else:
-            lost_fields[f"{obj.type}.{field.name}"] += 1
-    present = {field.name for field in kept}
-    kept.extend(_default(name, *value) for name, value in step.defaults.get(obj.type, {}).items() if name not in present)
-    obj.fields = sorted(kept, key=lambda field: known.index(field.name))
+    for obj in _concerned(root, step):
+        known = step.schema.get(obj.type)
+        if known is None:
+            unknown_types[obj.type] += 1
+            continue
+        fields = {field.name: field for field in obj.fields}
+        lost_fields.update(f"{obj.type}.{name}" for name in fields if name not in known)
+        for name, value in step.defaults.get(obj.type, {}).items():
+            if name not in fields:
+                fields[name] = _default(name, *value)
+        obj.fields = [fields[name] for name in known if name in fields]
 
 
 def _default(name, code, value):

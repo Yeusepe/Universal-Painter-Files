@@ -5,10 +5,11 @@ request names the smallest of these that contains the unsupported feature. The p
 in the newer Painter, and captures.py puts them into the converted project.
 """
 from dataclasses import dataclass, replace
+from functools import cache
 import hashlib
 import json
 
-from .hbo import ARRAYS, Object
+from .hbo import ARRAYS, Object, Rows
 
 DATASETS = ("paint/document.bin", "paint/default_material.bin")
 MASK, LAYER, STACK = "mask_stack", "layer", "full_stack_channel"
@@ -58,28 +59,41 @@ class _Place:
         return replace(self, **changes)
 
 
+def _place(path, obj):
+    place = _Place()
+    for parent, field, index in path:
+        place = place.enter(parent).child(parent, field, index)
+    return place.enter(obj)
+
+
 def plan(root, profile, dataset, target):
     """The requests for one stream. Their ids do not depend on the target."""
     requests = {}
 
-    def visit(obj, place):
-        place = place.enter(obj)
-        paints = obj.type.startswith(("DataAction", "DataSource", "DataLayer")) or obj.type in ("DataStackActions", "DataBlending")
-        supported = obj.type in profile.renamed_types or obj.type not in profile.blacklist and (
-            obj.type in profile.schema or not paints)
-        if not supported:
-            if not paints:
+    def paints(type):
+        return type.startswith(("DataAction", "DataSource", "DataLayer")) or type in ("DataStackActions", "DataBlending")
+
+    @cache
+    def supported(type):
+        return type in profile.renamed_types or type not in profile.blacklist and (type in profile.schema or not paints(type))
+
+    def visit(obj, path):
+        if not supported(obj.type):
+            if not paints(obj.type):
                 return  # A setting: it can only be dropped.
+            place = _place(path, obj)
             if obj.type != "DataActionAnchor" or place.in_mask:  # An anchor in a layer has no pixels of its own.
                 _add(requests, _request(obj, place, dataset, target))
         for field in obj.fields:
             if (obj.type, field.name) == ("DataMaterialStack", "selections"):
                 continue  # Saved selections are not part of the picture.
+            if isinstance(field.value, bytes) or isinstance(field.value, Rows) and supported(field.value.shape[0]):
+                continue
             for index, child in enumerate(field.value if field.code in ARRAYS else field.objects):
                 if isinstance(child, Object):
-                    visit(child, place.child(obj, field, index))
+                    visit(child, (*path, (obj, field, index)))
 
-    visit(root, _Place())
+    visit(root, ())
     return _without_shadowed(list(requests.values()))
 
 

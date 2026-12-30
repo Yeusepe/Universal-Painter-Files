@@ -1,4 +1,5 @@
 """One stream through the steps of a conversion: what changes, what is lost, and what stops it."""
+from collections import Counter
 from pathlib import Path
 import struct
 import sys
@@ -7,7 +8,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "spp_downgrader"))
-from engine import hbo  # noqa: E402
+from engine import hbo, rules  # noqa: E402
 from engine.migrate import Migration  # noqa: E402
 from engine.profile import Profile, Step, load, read_json  # noqa: E402
 from test_hbo import obj, tree  # noqa: E402
@@ -42,6 +43,31 @@ class MigrationTests(unittest.TestCase):
                                     second | dict(target_max_data_version=81))
                     converted, registry, version = hbo.read(moved.write())
                     self.assertEqual((tree(converted), registry, version), (tree(expected), False, 81))
+
+    def test_objects_that_are_skipped_would_not_have_changed(self):
+        skipped = 0
+        for newer, older in zip(VERSIONS, VERSIONS[1:]):
+            step = load(newer, older).steps[0]
+            for type, fields in load("12.2", newer).schema.items():
+                item = obj(type, **{name: (12, 7) for name in fields})
+                if rules.concerns(step, item.shape):
+                    continue
+                before, skipped = tree(item), skipped + 1
+                with mock.patch.object(rules, "concerns", return_value=True):
+                    rules.convert(item, step, Counter())
+                    rules.prune(item, step)
+                    rules.project(item, step, Counter(), Counter())
+                self.assertEqual(tree(item), before, f"{newer} to {older}")
+        self.assertGreater(skipped, 300)
+
+    def test_rows_stay_packed_until_a_rule_concerns_them(self):
+        root = obj("Root", rows=(17, [obj("Point", at=(5, index), old=(10, 1)) for index in range(3)]))
+        schema = {"Root": ["rows"], "Point": ["at", "old"]}
+        same = migrate(root, dict(target_format="registry", schema=schema))
+        self.assertIsNone(same.root.field("rows").value.items)
+        self.assertEqual(tree(written(same)), tree(root))
+        changed = written(migrate(root, dict(target_format="registry", schema=schema, blacklist=["Point.old"])))
+        self.assertEqual(tree(changed), tree(obj("Root", rows=(17, [obj("Point", at=(5, index)) for index in range(3)]))))
 
     def test_inline_objects_never_become_registry_objects(self):
         with self.assertRaisesRegex(ValueError, "Unsupported HBO migration"):

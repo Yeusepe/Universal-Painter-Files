@@ -1,9 +1,11 @@
 """Turns a .spp project into a .uspp archive that can be built for any Painter version."""
 from datetime import datetime
+import itertools
 import json
 from pathlib import Path
 import struct
 import zipfile
+import zlib
 
 import h5py
 
@@ -36,7 +38,7 @@ def pack(source, output, *, captures=None, budget=BUDGET):
             print("Detected Painter v" + ".".join(map(str, version.values())))
         metadata |= {f"root_{key}": value for key, value in native.describe_attributes(file).items() if value}
 
-        # The payload is mostly compressed already, so a higher level costs time and saves little.
+        # A higher level costs time and saves little. What is compressed already is stored as it is.
         with replacing(source, output) as temporary, \
                 zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
             for name, value in (("manifest", manifest), ("structure", structure), ("metadata", metadata), ("groups", groups)):
@@ -76,16 +78,19 @@ def _tree(group, path, seen, groups, datasets):
 
 
 def _write_json(archive, name, value):
-    archive.writestr(f"{name}.json", json.dumps(value, indent=2, allow_nan=False))
+    archive.writestr(f"{name}.json", json.dumps(value, indent=2, allow_nan=False), zipfile.ZIP_DEFLATED)
 
 
 def _write_dataset(archive, path, dataset, index, total):
     """Store the bytes under a number, because a dataset's name need not be a valid file name."""
     progress(0.10 + 0.88 * index / total, "Compressing  " + path.rsplit("/", 1)[-1])
-    member, start = f"data/{index:08d}.bin", b""
+    member, blocks = f"data/{index:08d}.bin", native.read_blocks(dataset)
+    first = next(blocks, b"")
+    sample, start = first[:65536], first[:12]
+    packed = len(zlib.compress(sample, 1)) > 0.97 * len(sample)
+    archive.compression = zipfile.ZIP_STORED if packed else zipfile.ZIP_DEFLATED
     with archive.open(member, "w", force_zip64=dataset.nbytes >= zipfile.ZIP64_LIMIT) as payload:
-        for block in native.read_blocks(dataset):
-            start = start or block[:12]
+        for block in itertools.chain([first], blocks):
             payload.write(block)
     header = None
     if is_hbo(start) and len(start) == 12:

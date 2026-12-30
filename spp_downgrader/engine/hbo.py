@@ -5,6 +5,7 @@ type once and refer to it by number (registry framing). Both give the same tree:
 type and a list of Fields, and the code of a Field says what its value is.
 """
 import struct
+from types import NoneType
 
 from .profile import read_json
 
@@ -24,7 +25,7 @@ class UnknownPrimitive(ValueError):
 
 
 class Field:
-    """The value is bytes, an Object, None for a null object, or a list of array items.
+    """The value is bytes, an Object, None for a null object, or a list (or Rows) of array items.
 
     Array items are Objects or None. Other items, which only inline framing has, are nameless Fields.
     """
@@ -54,6 +55,11 @@ class Object:
     def __init__(self, type, fields):
         self.type, self.fields = type, fields
 
+    @property
+    def shape(self):
+        """What a type declaration says: the type, and the name and code of each field."""
+        return self.type, tuple([(field.name, field.code) for field in self.fields])
+
     def field(self, name):
         return next((field for field in self.fields if field.name == name), None)
 
@@ -78,14 +84,43 @@ class Object:
             self.fields.append(Field(name, code, value))
 
 
-def walk(root):
-    """Every object below root, parents first."""
-    waiting = [root]
+class Rows:
+    """An array of objects that hold only plain values. They stay one block of bytes until somebody looks at them.
+
+    Most objects of a project are the points of its brush strokes, which no conversion changes.
+    """
+    __slots__ = ("shape", "count", "data", "items")
+
+    def __init__(self, shape, count, data):
+        self.shape, self.count, self.data, self.items = shape, count, data, None
+
+    def __len__(self):
+        return self.count
+
+    def __iter__(self):
+        if self.items is None:
+            read, (type, members) = _Registry(self.data, 0), self.shape
+            self.items = [Object(type, [Field(name, code, read.plain(code)) for name, code in members]) for _ in range(self.count)]
+        return iter(self.items)
+
+    def __getitem__(self, index):
+        return list(self)[index]
+
+
+def family(root, wanted=None):
+    """Every object below root with its parent, parents first. Rows of a shape that is not wanted stay packed."""
+    waiting = [(root, None)]
     while waiting:
-        obj = waiting.pop()
-        yield obj
+        obj, parent = waiting.pop()
+        yield obj, parent
         for field in obj.fields:
-            waiting.extend(field.objects)
+            if not isinstance(field.value, (bytes, NoneType)) and not (
+                    wanted and isinstance(field.value, Rows) and not wanted(field.value.shape)):
+                waiting.extend([(child, obj) for child in field.objects])
+
+
+def walk(root):
+    return (obj for obj, _ in family(root))
 
 
 def is_hbo(data):
@@ -108,8 +143,8 @@ def read(data):
 class _Reader:
     sizes = {}
 
-    def __init__(self, data):
-        self.data, self.at, self.types = data, 12, []
+    def __init__(self, data, at=12):
+        self.data, self.at, self.types = data, at, []
 
     def take(self, size):
         start, self.at = self.at, self.at + size
@@ -181,7 +216,7 @@ class _Registry(_Reader):
         index = self.number()
         if index == NEW_TYPE:
             index = len(self.types)
-            self.types.append((self.text(), [(self.text(), self.number()) for _ in range(self.number())]))
+            self.types.append((self.text(), tuple([(self.text(), self.number()) for _ in range(self.number())])))
         if index >= len(self.types):
             raise ValueError(f"Type index out of range: {index}")
         return self.types[index]
@@ -198,8 +233,13 @@ class _Registry(_Reader):
             return self.object()
         if code in ARRAYS:
             count = self.count()
-            shared = self.type() if count and code == SHARED_ARRAY else None
-            return [self.body(shared) if shared else self.object() for _ in range(count)]
+            if code != SHARED_ARRAY or not count:
+                return [self.object() for _ in range(count)]
+            shape = self.type()
+            sizes = [None if member == STRING else self.sizes.get(member) for _, member in shape[1]]
+            if None not in sizes:
+                return Rows(shape, count, self.take(count * sum(sizes)))
+            return [self.body(shape) for _ in range(count)]
         return self.plain(code)
 
 
@@ -274,25 +314,24 @@ class _RegistryWriter(_Writer):
         self.object(root)
         struct.pack_into("<I", self.data, 16, len(self.types))
 
-    def type(self, obj):
-        signature = obj.type, tuple((field.name, field.code) for field in obj.fields)
-        if signature in self.types:
-            self.number(self.types[signature])
-            return signature
-        self.types[signature] = len(self.types)
+    def type(self, shape):
+        if shape in self.types:
+            self.number(self.types[shape])
+            return
+        self.types[shape] = len(self.types)
+        type, members = shape
         self.number(NEW_TYPE)
-        self.bytes(obj.type.encode())
-        self.number(len(obj.fields))
-        for field in obj.fields:
-            self.bytes(field.name.encode())
-            self.number(field.code)
-        return signature
+        self.bytes(type.encode())
+        self.number(len(members))
+        for name, code in members:
+            self.bytes(name.encode())
+            self.number(code)
 
     def object(self, obj):
         start = len(self.data)
         self.number(0)
         if obj is not None:
-            self.type(obj)
+            self.type(obj.shape)
             self.fields(obj)
             self.end(start)
 
@@ -305,10 +344,14 @@ class _RegistryWriter(_Writer):
             self.object(value)
         elif code in ARRAYS:
             self.number(len(value))
-            if code == SHARED_ARRAY and value:
-                members = self.type(value[0])[1]
+            if isinstance(value, Rows) and value.items is None:
+                self.type(value.shape)
+                self.data += value.data
+            elif code == SHARED_ARRAY and value:
+                shape = value[0].shape
+                self.type(shape)
                 for item in value:
-                    if tuple((field.name, field.code) for field in item.fields) != members:
+                    if item.shape != shape:
                         raise ValueError(f"The {item.type} items of one array differ in their fields")
                     self.fields(item)
             else:

@@ -1,7 +1,11 @@
 """Stores images anew that Painter 9.1 and newer keep as JPEG 2000, which older versions show as empty."""
+from concurrent.futures import BrokenExecutor, ProcessPoolExecutor
 import io
 from math import prod
+from multiprocessing import parent_process
+import os
 import struct
+from threading import Thread
 
 import numpy as np
 from openjpeg import decode
@@ -12,9 +16,46 @@ CHANNELS = {"RGBA16": 4, "LUM16": 1}  # Painter only uses JPEG 2000 for these. I
 TILE = struct.Struct("<4IQ")  # Left, top, right, bottom, and the size of the JPEG 2000 file that follows.
 
 
+WORKERS = min(4, os.cpu_count() or 1)  # Each can need 400 MB.
+
+
+class Converter:
+    """Converts the images of an archive in other processes, because Python waits while the decoder works."""
+
+    def __init__(self, archive):
+        self.archive, self.pool, self.started = archive, ProcessPoolExecutor(WORKERS, initializer=_end_with_parent), {}
+        self.names = [name for name in archive.datasets if name.startswith("resources/") and "/.alg_meta/" not in name
+                      and is_jpeg2000(archive.start(name, 1024))]
+
+    def convert(self, name):
+        """The new image, or None when the dataset is no JPEG 2000 image. Also starts on the images that follow."""
+        if name not in self.names:
+            return None
+        at = self.names.index(name)
+        try:
+            for ahead in self.names[at:at + WORKERS + 1]:
+                if ahead not in self.started:
+                    self.started[ahead] = self.pool.submit(convert, self.archive.data(ahead))
+            return self.started.pop(name).result()
+        except BrokenExecutor:  # This computer does not let us start them, or has too little memory.
+            return convert(self.archive.data(name))
+
+
+def _end_with_parent():
+    """Otherwise the processes would stay forever when the plugin cancels a conversion."""
+    def wait():
+        parent_process().join()
+        os._exit(1)
+    Thread(target=wait, daemon=True).start()
+
+
+def is_jpeg2000(data):
+    return "jp2".encode("utf-16-be") in data[:1024]
+
+
 def convert(data):
     """The image with the same pixels as LZ4, or None when it is no JPEG 2000 image."""
-    if "jp2".encode("utf-16-be") not in data[:1024]:
+    if not is_jpeg2000(data):
         return None
     try:
         header, tiles = read_map(data)
