@@ -6,6 +6,7 @@
   plan        --uspp project.uspp --target 10                 show what a conversion would lose, as JSON
   build       --uspp project.uspp --target 10 -o new.spp      build a project for a version
   convert     project.spp --target 10 -o new.spp              pack and build at once
+  batch       projects… [-o folder]                           pack many projects or folders at once
   raster-plan project.spp -o plan.json                        list the pixels to capture before packing
 """
 import multiprocessing
@@ -23,7 +24,7 @@ import traceback
 
 import h5py
 
-from engine import capture_plan, hbo, losses, profile, settings, shaders
+from engine import batch, capture_plan, hbo, losses, profile, settings, shaders
 from engine.archive import BUDGET, Archive, summarize
 from engine.build import build
 from engine.migrate import Migration
@@ -172,6 +173,11 @@ def cmd_convert(args):
         return cmd_build(args)
 
 
+def cmd_batch(args):
+    options = {name: value for name, value in vars(args).items() if name != "run"}
+    return int(batch.run(options.pop("inputs"), **options) > 0)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(required=True)
@@ -193,6 +199,13 @@ def main():
     command(cmd_plan, uspp, target)
     command(cmd_build, uspp, target, output)
     command(cmd_convert, project, target, output, *captures, argument("--keep-uspp"))
+    command(cmd_batch, argument("inputs", nargs="+", help=".spp files and folders"),
+            argument("-o", "--output-folder", dest="folder", help="instead of beside each project"),
+            argument("-r", "--recursive", action="store_true", help="also look in the folders inside"),
+            argument("--overwrite", action="store_true", help="recycle a .uspp that exists and replace it"),
+            argument("--recycle-sources", action="store_true", help="recycle each .spp once its .uspp is checked"),
+            argument("--dry-run", action="store_true", help="only show what would happen"),
+            argument("--workers", type=int, choices=range(1, 62), metavar="N", default=4, help="projects at the same time"))
     command(cmd_raster_plan, project, argument("--targets", default="all-lower"), argument("-o", "--output"))
     args = parser.parse_args()
     gc.disable()  # It would search a million small objects again and again, and this process ends soon.

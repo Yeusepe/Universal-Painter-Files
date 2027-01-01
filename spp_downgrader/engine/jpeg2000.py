@@ -23,7 +23,7 @@ class Converter:
     """Converts the images of an archive in other processes, because Python waits while the decoder works."""
 
     def __init__(self, archive):
-        self.archive, self.pool, self.started = archive, ProcessPoolExecutor(WORKERS, initializer=_end_with_parent), {}
+        self.archive, self.pool, self.started = archive, ProcessPoolExecutor(WORKERS, initializer=end_with_parent), {}
         self.names = [name for name in archive.datasets if name.startswith("resources/") and "/.alg_meta/" not in name
                       and is_jpeg2000(archive.start(name, 1024))]
 
@@ -41,7 +41,7 @@ class Converter:
             return convert(self.archive.data(name))
 
 
-def _end_with_parent():
+def end_with_parent():
     """Otherwise the processes would stay forever when the plugin cancels a conversion."""
     def wait():
         parent_process().join()
