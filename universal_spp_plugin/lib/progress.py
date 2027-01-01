@@ -166,7 +166,10 @@ def run_json_with_progress(parent, title, argv, env_extra=None, *, timeout_ms=12
     """
     ok, err, stdout = _run_with_progress(parent, title, argv, env_extra, timeout_ms=timeout_ms)
     if not ok:
-        return False, None, err
+        try:
+            return False, None, json.loads(stdout)["error"]
+        except (KeyError, TypeError, ValueError):
+            return False, None, err
     try:
         return True, json.loads(stdout), ""
     except (TypeError, ValueError) as exc:

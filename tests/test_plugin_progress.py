@@ -175,6 +175,11 @@ class PluginProgressTests(unittest.TestCase):
         self.assertIn("invalid JSON", error)
         self.assert_stopped()
 
+    def test_an_error_in_json_is_shown_without_the_json(self):
+        command = self.command("import sys\nprint('{\"error\": \"update the plugin\"}')\nsys.exit(2)\n")
+        self.assertEqual(progress.run_json_with_progress(None, "Too new", command, timeout_ms=2000), (False, None, "update the plugin"))
+        self.assert_stopped()
+
     def test_utf8_split_between_notifications_is_preserved_in_json_and_diagnostics(self):
         for exit_code in (0, 4):
             with self.subTest(exit_code=exit_code):
