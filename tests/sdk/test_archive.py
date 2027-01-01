@@ -50,7 +50,7 @@ class ArchiveTests(unittest.TestCase):
         for index, (name, raw, code) in enumerate((
                 ("manifest.json", b"{", "JSON_INVALID"), ("manifest.json", b"[]", "JSON_INVALID"), ("manifest.json", b"\xff", "JSON_INVALID"),
                 ("manifest.json", b"[" * 100_000, "JSON_INVALID"), ("datasets.json", b'{"a": 1}', "JSON_INVALID"),
-                ("manifest.json", b'{"format_version": 3}', "VERSION_UNSUPPORTED"), ("manifest.json", b"{}", "VERSION_UNSUPPORTED"))):
+                ("manifest.json", b'{"format_version": 4}', "VERSION_UNSUPPORTED"), ("manifest.json", b'{"format_version": "3"}', "VERSION_UNSUPPORTED"))):
             path = self.base / f"{index}.uspp"
             with zipfile.ZipFile(path, "w") as target:
                 for member, data in {"manifest.json": b'{"format_version": 2}', "datasets.json": b"{}", name: raw}.items():

@@ -13,7 +13,7 @@ license-files = ["LICENSE", "NOTICE.md"]
 dependencies = ["cbor2>=6.2.0.post2,<7"]
 
 [project.optional-dependencies]
-images = ["lz4>=4.3,<5"]
+images = ["lz4>=4.3,<5", "imagecodecs>=2025.3"]
 
 [project.scripts]
 uspp = "uspp.__main__:main"

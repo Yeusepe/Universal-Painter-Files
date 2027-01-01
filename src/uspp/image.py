@@ -2,12 +2,17 @@
 from dataclasses import dataclass
 import struct
 import zlib
-from .errors import Limits, fail
+from .errors import Limits, USPPError, fail
 
 TILES = b".S4TID.."
 # Qt variant type of every known header field.
 _TYPES = dict(width=3, height=3, pitch=4, version=10, format=10, flags=3, dataSizeRaw=5, dataSizeLZ4=5,
               compression=10, colorSpace=2, alphaFormat=2, ICCdataSize=3)
+# What an archive stores as JPEG XL. format: bytes per sample, and how many channels each file has
+_FILES = {"BGRA8": (1, (3, 1)), "LUM8": (1, (1,)), "RGBA16": (2, (1, 1, 1, 1)), "LUM16": (2, (1,)),
+          "RGBA16F": (2, (3, 1)), "RGBA32F": (2, (1,) * 8)}
+_TILE, _CODESTREAM = struct.Struct("<4IQ"), b"jp2c"
+_COMMENT = b"\xff\x64\x00\x25\x00\x01Created by OpenJPEG version 2.4.0"  # As in Painter's tiles.
 # format: bit depth, components, header flags, alpha formats, storable as PNG
 _LAYOUTS = {"BGRA8": (8, 4, 0, (1, 2), True), "RGBA16": (16, 4, 0, (1,), True), "LUM8": (8, 1, 0, (1,), True),
             "LUM16": (16, 1, 2, (2,), True), "RGBA16F": (16, 4, 0, (1,), False), "RGBA32F": (32, 4, 0, (1,), False)}
@@ -87,16 +92,55 @@ class Image:
         return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows, 6)) + chunk(b"IEND", b"")
 
 
-def _header(reader):
+def _header(reader, types=_TYPES):
     values = {}
-    for _ in range(min(reader.uint(), len(_TYPES) + 1)):
+    for _ in range(min(reader.uint(), len(types) + 1)):
         name, kind = reader.string(), reader.uint()
-        if name in values or _TYPES.get(name) != kind or reader.take(1) != b"\0":
+        if name in values or types.get(name) != kind or reader.take(1) != b"\0":
             fail("IMAGE_UNSUPPORTED", "Image header has an unknown or repeated field", offset=reader.position)
         values[name] = reader.string() if kind == 10 else int.from_bytes(reader.take(8 if kind in (4, 5) else 4), "big", signed=True)
-    if values.keys() | {"ICCdataSize"} != _TYPES.keys() or (values["version"], values["compression"]) != ("v2", "lz4"):
+    if types is _TYPES and (values.keys() | {"ICCdataSize"} != _TYPES.keys() or (values["version"], values["compression"]) != ("v2", "lz4")):
         fail("IMAGE_UNSUPPORTED", "Image version, compression or fields are unsupported")
     return values
+
+
+def restore(shell, level, files, limits=Limits()):
+    """The bytes that Painter stored, from an archive that keeps an image's pixels as JPEG XL."""
+    try:
+        import imagecodecs
+        import lz4.block
+        import numpy as np
+    except ImportError:
+        fail("IMAGE_CODEC_REQUIRED", "Install universal-spp-sdk[images] to read this image")
+    reader = _Reader(shell)
+    values = _header(reader, _TYPES | dict(tilesCount=3))
+    width, height, (depth, groups) = values.get("width", 0), values.get("height", 0), _FILES.get(values.get("format"), (0, ()))
+    if min(width, height) <= 0 or len(groups) != len(files):
+        fail("IMAGE_INVALID", "The stored image does not match its header")
+    if width * height * depth * sum(groups) > limits.max_read_bytes:
+        fail("LIMIT", "The image is too large to read at once")
+    try:  # The arrays keep a wrong file from taking more memory than the header says.
+        pixels = np.dstack([imagecodecs.jpegxl_decode(file, out=np.empty(
+            (height, width) if count == 1 else (height, width, count), f"u{depth}")) for count, file in zip(groups, files)])
+    except (RuntimeError, ValueError) as error:
+        raise USPPError("IMAGE_INVALID", "The stored image cannot be decompressed") from error
+    head, rest, parts = shell[:reader.position], shell[reader.position:], []
+    if values.get("compression") == "lz4":
+        mode = {} if level is None else dict(mode="high_compression", compression=level)
+        return head + lz4.block.compress(pixels.tobytes(), store_size=False, **mode) + rest
+    for _ in range(values.get("tilesCount", 0)):
+        end = rest.find(_CODESTREAM, _TILE.size) + len(_CODESTREAM)
+        if end < _TILE.size:
+            fail("IMAGE_INVALID", "A tile of the stored image is missing")
+        left, top, right, bottom, _ = _TILE.unpack_from(rest)
+        channels = int.from_bytes(rest[_TILE.size + 56:_TILE.size + 58], "big")
+        tile = np.ascontiguousarray(pixels[top:bottom, left:right, 0 if channels == 1 else slice(channels)])
+        file = imagecodecs.jpeg2k_encode(tile, level=0, codecformat="j2k", reversible=True, mct=False)
+        at = file.index(_COMMENT[:2])
+        file = rest[:end] + file[:at] + _COMMENT + file[at + 2 + int.from_bytes(file[at + 2:at + 4], "big"):]
+        parts.append(file + bytes(-(len(file) - _TILE.size) % 8))
+        rest = rest[end:]
+    return head + b"".join(parts) + rest
 
 
 def decode(raw, limits=Limits()):

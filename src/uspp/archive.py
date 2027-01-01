@@ -3,12 +3,15 @@ from contextlib import contextmanager
 import hashlib
 import io
 import json
+import lzma
 from pathlib import Path
 import zipfile
 import zlib
+from . import image
 from .errors import Limits, USPPError, check, fail
 
 RASTERS = "raster/manifest.json"
+FORMATS = (1, 2, 3)  # Archives that do not say are 1. Since 3, images can be stored as JPEG XL.
 
 
 @contextmanager
@@ -52,8 +55,8 @@ class Archive:
             if sum(info.file_size for info in self.members.values()) > limits.max_total_bytes:
                 fail("LIMIT", "The archive's contents are too large")
             self.manifest = self.json("manifest.json")
-            if self.manifest.get("format_version", self.manifest.get("version")) not in (2, "1.0"):
-                fail("VERSION_UNSUPPORTED", "This .uspp version is not supported")
+            if self.format not in FORMATS:
+                fail("VERSION_UNSUPPORTED", "This .uspp was saved by a newer version; update the SDK to open it")
             self.datasets = self.json("datasets.json")  # Dataset path -> what the archive says about it.
             if not all(isinstance(info, dict) for info in self.datasets.values()):
                 fail("JSON_INVALID", "Dataset entries must be objects", member="datasets.json")
@@ -62,6 +65,10 @@ class Archive:
             if isinstance(error, (zipfile.BadZipFile, EOFError, UnicodeError, NotImplementedError)):
                 raise USPPError("ARCHIVE_INVALID", "This is not a readable .uspp archive") from error
             raise
+
+    @property
+    def format(self):
+        return self.manifest.get("format_version", 1)
 
     def chunks(self, name):
         """Yield a member's bytes, checked against its checksum and declared size."""
@@ -75,7 +82,7 @@ class Archive:
                     check(self.cancel)
                     size += len(chunk)
                     yield chunk
-        except (zipfile.BadZipFile, EOFError, NotImplementedError, OSError, RuntimeError, zlib.error) as error:
+        except (zipfile.BadZipFile, EOFError, NotImplementedError, OSError, RuntimeError, lzma.LZMAError, zlib.error) as error:
             raise USPPError("MEMBER_UNREADABLE", "The member is damaged, encrypted or uses unknown compression", member=name) from error
         if size != info.file_size:
             fail("MEMBER_UNREADABLE", "The member differs from its declared size", member=name)
@@ -87,13 +94,28 @@ class Archive:
         return b"".join(self.chunks(name))
 
     def member(self, dataset):
-        """The name of the member that holds a dataset's data."""
+        """The name of the member that holds a dataset's data, or the start of an image stored as JPEG XL."""
         if dataset not in self.datasets:
             fail("DATASET_MISSING", "The project has no such dataset", dataset=dataset)
-        return self.datasets[dataset].get("data_file")
+        return (self.datasets[dataset].get("image") or self.datasets[dataset]).get("data_file")
 
     def read_dataset(self, dataset):
-        return self.read(self.member(dataset))
+        return b"".join(self.dataset_chunks(dataset, self.limits.max_read_bytes))
+
+    def dataset_chunks(self, dataset, limit=None):
+        """Yield a dataset's bytes as Painter stored them."""
+        member = self.member(dataset)
+        if not (stored := self.datasets[dataset].get("image")):
+            yield from [self.read(member, limit)] if limit else self.chunks(member)
+            return
+        raw = image.restore(self.read(member), stored.get("level"), [self.read(name) for name in stored["pixels"]], self.limits)
+        if hashlib.sha256(raw).hexdigest() != stored["sha256"]:
+            fail("MEMBER_UNREADABLE", "This release of the image libraries cannot restore the exact bytes", dataset=dataset)
+        yield raw
+
+    def dataset_digest(self, dataset):
+        stored = self.datasets[dataset].get("image")
+        return stored["sha256"] if stored else self.digest(self.member(dataset))
 
     def json(self, name):
         try:
@@ -122,10 +144,12 @@ class Archive:
                         raise
                     found.append(error)
         for path, info in self.datasets.items():
-            member = self.members.get(str(info.get("data_file")))
-            if member is None:
+            stored = info.get("image")
+            names = [stored.get("data_file"), *stored.get("pixels", [])] if stored else [info.get("data_file")]
+            member = self.members.get(str(names[0]))
+            if not all(str(name) in self.members for name in names):
                 found.append(USPPError("MEMBER_MISSING", "The dataset's data is missing", dataset=path))
-            elif info.get("size", member.file_size) != member.file_size:
+            elif not stored and info.get("size", member.file_size) != member.file_size:
                 found.append(USPPError("SIZE_MISMATCH", "The dataset's data has the wrong size", dataset=path))
         try:
             for asset in self.json(RASTERS).get("assets", []) if RASTERS in self.members else []:

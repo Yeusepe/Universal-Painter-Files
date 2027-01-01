@@ -153,7 +153,7 @@ class Asset:
             decoded = self.image()
             chunks = [decoded.pixels if format == "pixels" else decoded.to_png(alpha)]
         else:
-            chunks = self.project.archive.chunks(self.info.get("data_file"))
+            chunks = self.project.archive.dataset_chunks(self.id)
         with new_file(output) as stream:
             stream.writelines(chunks)
         return Path(output).absolute()

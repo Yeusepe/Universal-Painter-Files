@@ -127,7 +127,7 @@ class Converter:
                 if path not in after.datasets and downgrade:
                     continue
                 if path in after.datasets:
-                    if before.digest(before.member(path)) == after.digest(after.member(path)):
+                    if before.dataset_digest(path) == after.dataset_digest(path):
                         continue
                     raw = after.read_dataset(path)
                     if downgrade and raw[:4] == MAGIC:

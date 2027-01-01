@@ -114,7 +114,10 @@ It can read and write any file its user can, so only let trusted programs start 
 
 A `.uspp` is an ordinary ZIP file, so any ZIP tool can unpack one.
 `uspp.Archive(path)` reads its `members` and `datasets`, `write()` makes a changed
-copy, and `problems()` checks every byte against its checksum.
+copy, and `problems()` checks every byte against its checksum. `format` is how the
+archive is written, and 1 if it does not say. Since format 3 images can be stored as
+JPEG XL; `read_dataset()` gives back Painter's own bytes, and needs
+`universal-spp-sdk[images]` for those.
 
 For files you do not trust, pass smaller `limits=uspp.Limits(...)`. Pass
 `cancel=threading.Event()` to stop work early. Failures raise `uspp.USPPError`
