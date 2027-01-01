@@ -62,21 +62,23 @@ class BuildTests(unittest.TestCase):
         with h5py.File(output) as file:
             self.assertEqual((list(file), file[settings.DATASET][()].tobytes()), ([settings.DATASET], settings_bytes()))
 
-    def test_archives_of_older_plugins_have_no_texture_cache(self):
-        names = {"texture-cache/1/list": b"cache", "paint/other.bin": b"other"}
-        path = self.archive(**names)
-        with zipfile.ZipFile(path) as old:
-            contents = {name: old.read(name) for name in old.namelist()}
-        datasets = json.loads(contents["datasets.json"])
-        del contents[datasets.pop("texture-cache/1/list")["data_file"]]
-        contents["datasets.json"] = json.dumps(datasets)
-        with zipfile.ZipFile(path, "w") as new:
-            for name, data in contents.items():
-                new.writestr(name, data)
-        build(path, self.base / "same.spp")
-        with h5py.File(self.base / "same.spp") as file:
-            self.assertEqual(file["paint/other.bin"][()].tobytes(), b"other")
-            self.assertNotIn("texture-cache/1/list", file)
+    def test_the_texture_cache_is_left_out(self):
+        path = self.archive(**{"texture-cache/1/list": b"CACHE", "paint/other.bin": b"other"})
+        with zipfile.ZipFile(path) as archive:
+            self.assertNotIn(b"CACHE", [archive.read(name) for name in archive.namelist()])
+            listed = {name: archive.read(name) for name in archive.namelist()}
+        structure = json.loads(listed["structure.json"])  # Like 0.1.17, whose archives still list it.
+        structure["children"]["texture-cache"]["children"]["1"]["children"]["list"] = {
+            "type": "dataset", "path": "texture-cache/1/list", "shape": [5], "dtype": "uint8"}
+        older = self.base / "older.uspp"
+        with zipfile.ZipFile(older, "w") as archive:
+            for name, data in (listed | {"structure.json": json.dumps(structure)}).items():
+                archive.writestr(name, data)
+        for source in (path, older):
+            build(source, self.base / "same.spp")
+            with h5py.File(self.base / "same.spp") as file:
+                self.assertEqual(file["paint/other.bin"][()].tobytes(), b"other")
+                self.assertEqual(list(file["texture-cache/1"]), [])
 
     def test_a_changed_dataset_may_be_smaller_than_its_chunks(self):
         with_uuid = b"\0\0\0\7" + b"\0\0\0\x16" + "projectUUID".encode("utf-16-be") + b"\0\0\0\x1e\0" + bytes(900) + settings_bytes()[4:]

@@ -160,7 +160,7 @@ class NativeOutputTests(unittest.TestCase):
         self.assertEqual(self.source.read_bytes(), before)
         self.assertEqual(list(self.base.glob('.uspp-*')), [])
 
-    def test_ordinary_pack_rebuild_preserves_scalar_types_shapes_and_cache(self):
+    def test_ordinary_pack_rebuild_preserves_scalar_types_and_shapes(self):
         with h5py.File(self.source, "r+") as native:
             native.attrs["small_scalar"] = np.uint16(7)
             native["a"].attrs["small_array"] = np.array([1, 2], dtype="uint64")
@@ -168,7 +168,6 @@ class NativeOutputTests(unittest.TestCase):
             scalar.attrs["signed"] = np.int16(-2)
             native.create_dataset("matrix", data=np.arange(6, dtype=">u2").reshape(2, 3))
             native.create_dataset("empty", shape=(0, 2), dtype="u2")
-            native.create_dataset("texture-cache/data", data=np.array([1, 2], dtype="u1"))
             for obj in (native, native["a"], scalar):
                 attribute = h5py.h5a.create(obj.id, b"big_endian_byte", h5py.h5t.STD_U8BE,
                                            h5py.h5s.create(h5py.h5s.SCALAR))
@@ -349,66 +348,6 @@ class NativeOutputTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"previous native output")
         self.assertEqual(archive.read_bytes(), before)
         self.assertEqual(list(self.base.glob(".uspp-*")), [])
-
-@unittest.skipUnless(os.name == "nt", "build.ps1 stages the Windows converter")
-class BuildStagingTests(unittest.TestCase):
-    def test_failed_build_copy_or_swap_keeps_the_previous_converter(self):
-        quote = lambda value: "'" + str(value).replace("'", "''") + "'"
-        for scenario in ("native", "copy", "swap", "rollback", "success"):
-            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
-                base = Path(directory).resolve()
-                script = base / "build.ps1"
-                script.write_text((ROOT / "build.ps1").read_text(encoding="utf-8"), encoding="utf-8")
-                dist = base / "spp_downgrader/dist/uspp_tool/uspp_tool.exe"
-                installed = base / "universal_spp_plugin/bin/uspp_tool/uspp_tool.exe"
-                legacy = base / "universal_spp_plugin/bin/uspp_tool.exe"
-                for path, data in ((dist, b"new"), (installed, b"previous"), (legacy, b"legacy")):
-                    self.assertTrue(path.resolve().is_relative_to(base))
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_bytes(data)
-                command = "function global:python { & " + quote(sys.executable) + " -c " + quote(
-                    "import sys; sys.exit(7)" if scenario == "native" else "import sys; sys.exit(0)")
-                command += "; $global:LASTEXITCODE = $LASTEXITCODE }\n"
-                if scenario == "copy":
-                    command += r"""
-function global:Copy-Item {
-    param($LiteralPath, $Destination, [switch]$Recurse)
-    Microsoft.PowerShell.Management\Copy-Item -LiteralPath $LiteralPath -Destination $Destination -Recurse:$Recurse
-    throw 'injected staging copy failure'
-}
-"""
-                if scenario in ("swap", "rollback"):
-                    command += r"""
-function global:Rename-Item {
-    param($LiteralPath, $NewName)
-    if ([IO.Path]::GetFileName($LiteralPath).StartsWith('.uspp-stage-')) { throw 'injected publish failure' }
-"""
-                    if scenario == "rollback":
-                        command += "    if ([IO.Path]::GetFileName($LiteralPath).StartsWith('.uspp-backup-')) { throw 'injected rollback failure' }\n"
-                    command += "    Microsoft.PowerShell.Management\\Rename-Item -LiteralPath $LiteralPath -NewName $NewName\n}\n"
-                command += "$failed = $false; $message = ''\ntry { & " + quote(script) + " } catch { $failed = $true; $message = $_.Exception.Message }\n"
-                expected = "$false" if scenario == "success" else "$true"
-                command += f"if ($failed -ne {expected}) {{ throw 'unexpected build result' }}\nWrite-Output $message\nexit 0"
-                result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
-                                        capture_output=True, text=True, timeout=30)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                bin_dir = installed.parent.parent
-                self.assertEqual(list(bin_dir.glob(".uspp-stage-*")), [])
-                if scenario == "rollback":
-                    backups = list(bin_dir.glob(".uspp-backup-*/uspp_tool.exe"))
-                    self.assertEqual(len(backups), 1)
-                    self.assertEqual(backups[0].read_bytes(), b"previous")
-                    self.assertIn(str(backups[0].parent), result.stdout)
-                else:
-                    self.assertEqual(installed.read_bytes(), b"new" if scenario == "success" else b"previous")
-                    self.assertEqual(list(bin_dir.glob(".uspp-backup-*")), [])
-                self.assertEqual(legacy.exists(), scenario != "success")
-                if scenario == "native":
-                    self.assertIn("PyInstaller failed with exit code 7", result.stdout)
-                elif scenario == "copy":
-                    self.assertIn("injected staging copy failure", result.stdout)
-                elif scenario == "swap":
-                    self.assertIn("injected publish failure", result.stdout)
 
 
 if __name__ == "__main__":

@@ -68,7 +68,7 @@ def _tree(group, path, seen, groups, datasets):
                 "datasets": [name for name, child in item.items() if isinstance(child, h5py.Dataset)],
                 "subgroups": [name for name, child in item.items() if isinstance(child, h5py.Group)]}
             tree["children"][name] = _tree(item, below, seen, groups, datasets)
-        else:
+        elif not below.startswith("texture-cache/"):  # Painter computes it again, and it can be most of the file.
             if item.is_virtual or item.external:
                 raise ValueError(f"Unsupported dataset stored in another file: {below}")
             datasets[below] = item
