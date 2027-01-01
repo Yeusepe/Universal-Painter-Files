@@ -125,7 +125,7 @@ class PluginUpdateTests(unittest.TestCase):
                 mode = owner.mode if release else owner.download_mode
                 if release:
                     data = json.dumps([{"tag_name": "v0.1.16", "assets": [{
-                        "name": "universal_spp_plugin-0.1.16.zip", "browser_download_url": owner.url + "/redirect",
+                        "name": owner.plugin.updater.asset_name_for_version("0.1.16"), "browser_download_url": owner.url + "/redirect",
                         "digest": "sha256:" + hashlib.sha256(packed).hexdigest()}]}]).encode("utf-8")
                 else:
                     data = packed

@@ -477,7 +477,7 @@ def _open_launch_if_gui_up():
 
 def on_open():
     if not runner.available():
-        dialogs.error("Converter not found.\nExpected bin/uspp_tool/uspp_tool.exe beside the plugin.")
+        dialogs.error(f"Converter not found.\nExpected {runner.tool_path()}")
         return
     uspp = dialogs.open_uspp()
     if uspp:
@@ -488,7 +488,7 @@ def _open_path(src):
     with _busy_operation():
         try:
             if not runner.available():
-                dialogs.error("Converter not found.\nExpected bin/uspp_tool/uspp_tool.exe beside the plugin.")
+                dialogs.error(f"Converter not found.\nExpected {runner.tool_path()}")
                 return
             if src.lower().endswith(".spp"):
                 source_for_name = src
@@ -533,9 +533,8 @@ def _open_path(src):
                 )
 
             temp_out = _temp_spp(source_for_name, target)
-            target_binary = version.running_binary()
-            _log(f"open: target=v{target}  binary={target_binary}")
-            argv, env = runner.build_args(uspp, target, temp_out, target_binary=target_binary)
+            _log(f"open: target=v{target}")
+            argv, env = runner.build_args(uspp, target, temp_out)
             ok, err = progress.run_with_progress(_parent(), f"Converting project to v{target}", argv, env)
             if not ok:
                 dialogs.error(f"Conversion failed.\n{err}")
@@ -562,7 +561,7 @@ def on_save():
     with _busy_operation():
         try:
             if not runner.available():
-                dialogs.error("Converter not found.\nExpected bin/uspp_tool/uspp_tool.exe beside the plugin.")
+                dialogs.error(f"Converter not found.\nExpected {runner.tool_path()}")
                 return
             if not sp_project.is_open():
                 dialogs.error("Open a project first.")

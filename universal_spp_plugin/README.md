@@ -15,7 +15,7 @@ The plugin keeps the UI small on purpose:
 - **Plugin Settings...** configures raster fallback capture and update checks.
 
 The plugin does not contain the conversion logic itself. It is a thin Qt/Painter
-integration layer over `bin/uspp_tool/uspp_tool.exe`.
+integration layer over the converter in `bin/uspp_tool/`.
 
 > [!IMPORTANT]
 > Universal SPP is unofficial and is not affiliated with, endorsed by, sponsored
@@ -27,9 +27,9 @@ integration layer over `bin/uspp_tool/uspp_tool.exe`.
 ## Install
 
 1. Get the `bin/uspp_tool/` converter folder.
-   - From a release: download the release build and keep the included
-     `universal_spp_plugin/bin/uspp_tool/uspp_tool.exe`.
-   - From source: run `build.ps1` from the repository root. It builds the
+   - From a release: download the one for your computer, which includes it.
+     [The main README](../README.md#install-the-plugin) lists them, and has one more step for Macs.
+   - From source: run `python build.py` in the repository root. It builds the
      converter and copies it into this plugin folder.
 2. In Painter, open **Python > Plugins Folder**.
 3. Open the `plugins` subfolder.
@@ -43,7 +43,7 @@ integration layer over `bin/uspp_tool/uspp_tool.exe`.
 6. Confirm the converter exists:
 
    ```text
-   python/plugins/universal_spp_plugin/bin/uspp_tool/uspp_tool.exe
+   python/plugins/universal_spp_plugin/bin/uspp_tool/uspp_tool.exe   (without .exe on Mac and Linux)
    ```
 
 7. In Painter, choose **Python > Reload Plugins Folder**, or restart Painter.
@@ -205,7 +205,7 @@ work:
 4. Run:
 
    ```text
-   uspp_tool.exe plan --uspp <file.uspp> --target <running-version>
+   uspp_tool plan --uspp <file.uspp> --target <running-version>
    ```
 
 5. Stop if no profile path exists.
@@ -214,7 +214,7 @@ work:
 7. Run:
 
    ```text
-   uspp_tool.exe build --uspp <file.uspp> --target <running-version> -o <temp.spp>
+   uspp_tool build --uspp <file.uspp> --target <running-version> -o <temp.spp>
    ```
 
 8. Ask where to save the opened `.spp` copy.
@@ -236,7 +236,7 @@ asks before closing the current project and retrying.
 5. Run:
 
    ```text
-   uspp_tool.exe pack <project.spp> -o <output.uspp>
+   uspp_tool pack <project.spp> -o <output.uspp>
    ```
 
 Because packing reads the `.spp` file directly, an unsaved temporary Painter
@@ -270,7 +270,7 @@ interpreter. If it points to an `.exe`, it runs that executable directly.
 Useful rebuild command from the repository root:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File build.ps1
+python build.py
 ```
 
 That command builds `spp_downgrader/dist/uspp_tool/` and stages it into
@@ -282,7 +282,8 @@ the repeated extraction cost of a PyInstaller one-file executable.
 | Problem | Check |
 | --- | --- |
 | **Universal menu does not appear** | Confirm the folder is installed as `python/plugins/universal_spp_plugin/`, then reload plugins and enable it in the **Python** menu. |
-| **Converter not found** | Confirm `bin/uspp_tool/uspp_tool.exe` exists inside the plugin folder, or set `USPP_TOOL` during development. Legacy `bin/uspp_tool.exe` releases remain supported. |
+| **Converter not found** | Confirm `bin/uspp_tool/uspp_tool.exe` exists inside the plugin folder (without `.exe` on Mac and Linux), or set `USPP_TOOL` during development. Legacy `bin/uspp_tool.exe` releases remain supported. |
+| **The converter does not start on a Mac** | macOS blocks downloaded programs that Apple has not notarized. See [the main README](../README.md#install-the-plugin). |
 | **Project must be saved first** | Save the Painter project as a `.spp`, then run **Save as Universal...** again. |
 | **Conversion is reported as unsupported** | The source version cannot reach the target version through the profiles currently shipped in `spp_downgrader/profiles/`. |
 | **Loss warning appears** | The target version is older and cannot represent some source data. The warning is generated from the active downgrade profile. |

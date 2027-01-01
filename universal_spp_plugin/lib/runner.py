@@ -1,10 +1,11 @@
-"""Locate and invoke the bundled uspp_tool.exe. Pure (no substance_painter / PySide),
+"""Locate and invoke the bundled converter. Pure (no substance_painter / PySide),
 so it is unit-testable headless. Data crosses the boundary as files + one JSON blob."""
 import os
 import sys
 import subprocess
 
 _PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_TOOL = "uspp_tool.exe" if os.name == "nt" else "uspp_tool"
 _CREATE_NO_WINDOW = 0x08000000  # Windows: don't flash a console for the child
 
 
@@ -19,8 +20,8 @@ def tool_path():
     if override:
         return override
     candidates = (
-        os.path.join(_PLUGIN_ROOT, "bin", "uspp_tool", "uspp_tool.exe"),
-        os.path.join(_PLUGIN_ROOT, "bin", "uspp_tool.exe"),
+        os.path.join(_PLUGIN_ROOT, "bin", "uspp_tool", _TOOL),
+        os.path.join(_PLUGIN_ROOT, "bin", _TOOL),
     )
     return next((path for path in candidates if os.path.exists(path)), candidates[0])
 
@@ -117,15 +118,11 @@ _PHASES = (
 )
 
 
-def build_args(uspp, target, out_spp, target_binary=None):
+def build_args(uspp, target, out_spp):
     """(argv, env) to convert a .uspp to a target .spp -- run via QProcess (progress.py), not
     a Python thread, so nothing extra has to be torn down at interpreter shutdown.
-    SPP_FAST trades compression for speed (the .spp is a temp Painter loads then discards);
-    SPP_TARGET_BINARY is the exact running Painter so the member filter reads the right version."""
-    env = {"SPP_FAST": "1"}
-    if target_binary:
-        env["SPP_TARGET_BINARY"] = target_binary
-    return _argv("build", "--uspp", uspp, "--target", target, "-o", out_spp), env
+    SPP_FAST trades compression for speed (the .spp is a temp Painter loads then discards)."""
+    return _argv("build", "--uspp", uspp, "--target", target, "-o", out_spp), {"SPP_FAST": "1"}
 
 
 def raster_plan_args(spp, out_plan, targets="all-lower"):

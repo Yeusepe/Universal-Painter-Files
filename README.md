@@ -46,7 +46,7 @@ below. See [the SDK guide](src/uspp/README.md).
 | --- | --- |
 | [`universal_spp_plugin/`](universal_spp_plugin/README.md) | The Painter plugin. It adds a **Universal** menu for saving `.uspp` files and opening `.uspp` or `.spp` files inside Painter. |
 | [`spp_downgrader/`](spp_downgrader/README.md) | The conversion engine and command line tool. It can pack, inspect, plan, and build projects without launching Painter. |
-| [`build.ps1`](build.ps1) | Builds `uspp_tool.exe` with PyInstaller and stages it into `universal_spp_plugin/bin/`. |
+| [`build.py`](build.py) | Builds the converter with PyInstaller, puts it into `universal_spp_plugin/bin/`, and packs the plugin for this kind of computer. |
 
 Supported profile chain:
 
@@ -67,16 +67,33 @@ formats still need a compatible migration profile.
 
 Use this path if you want the menu inside Painter.
 
-1. Download the latest `universal_spp_plugin.zip` release from the
-   [Releases](../../releases) page.
+1. Download the file for your computer from the [Releases](../../releases) page
+   (see the table below).
 2. Open Adobe Substance 3D Painter.
 3. Go to **Python > Plugins Folder**. This opens the correct plugin directory for
    your machine, usually `Documents\Adobe\Adobe Substance 3D Painter\python\plugins`.
 4. Extract the release so the plugin root is directly inside `plugins`.
-5. Make sure `universal_spp_plugin/bin/uspp_tool/uspp_tool.exe` exists.
+5. Make sure the folder `universal_spp_plugin/bin/uspp_tool` exists.
 6. Go to **Python > Reload Plugins Folder**, or restart Painter.
 7. Enable `universal_spp_plugin` from the **Python** menu if Painter did not
    enable it automatically.
+
+| Computer | File |
+| --- | --- |
+| Windows | `universal_spp_plugin-<version>.zip` |
+| Mac with Apple silicon | `universal_spp_plugin-<version>-macos-arm64.zip` |
+| Mac with Intel | `universal_spp_plugin-<version>-macos-x64.zip` |
+| Linux | `universal_spp_plugin-<version>-linux-x64.zip` |
+
+On a Mac, a browser marks the files as downloaded, and macOS then blocks the converter because it is not
+notarized by Apple. If you trust the release, remove that mark before you start Painter:
+
+```sh
+xattr -dr com.apple.quarantine ~/Documents/Adobe/Adobe\ Substance\ 3D\ Painter/python/plugins/universal_spp_plugin
+```
+
+The Mac and Linux versions are new. The converter and the updater are tested on
+both, but the plugin has not been tried inside Painter there yet.
 
 <img width="635" height="128" alt="How to Install" src="https://github.com/user-attachments/assets/d9db8d07-34d9-45ad-ad56-88a454ab9a4d" />
 
@@ -189,31 +206,29 @@ More engine detail is in
 
 ## Build From Source
 
-The plugin calls `universal_spp_plugin/bin/uspp_tool/uspp_tool.exe`. Client machines do not
-need Python when that executable is present. To build it yourself on Windows:
+The plugin runs the converter in `universal_spp_plugin/bin/uspp_tool/`, so users do
+not need Python. A converter only works on the kind of computer that built it. To
+build it yourself:
 
 ```powershell
 git clone <your-fork-url> universal-spp
 cd universal-spp
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
+.\.venv\Scripts\Activate.ps1   # Mac and Linux: source .venv/bin/activate
 pip install -r requirements-dev.txt
-powershell -ExecutionPolicy Bypass -File build.ps1
+python build.py
 ```
 
-`build.ps1` runs PyInstaller from inside `spp_downgrader/`, then copies the
-one-folder bundle to:
-
-```text
-universal_spp_plugin/bin/uspp_tool/uspp_tool.exe
-```
+This puts the converter into the plugin folder and writes the plugin's ZIP next to
+`build.py`. GitHub builds and tries the ZIP for every kind of computer after each push;
+they are attached to the run of the **Plugin** workflow.
 
 ## Requirements
 
-- Windows.
+- Windows, macOS or Linux.
 - Python 3.11 or newer for source use.
 - Runtime Python packages: `h5py`, `numpy`, `mmh3`, `lz4`, `pyspng`,
-  `pylibjpeg-openjpeg`.
+  `pylibjpeg-openjpeg`, `Send2Trash`.
 - Maintainer and build packages: `pyinstaller`, `py7zr`, `minidump`.
 
 The plugin itself is a normal Painter Python plugin. It does not use admin
@@ -243,7 +258,7 @@ The safest habit is:
 universal-spp/
 |-- spp_downgrader/        # conversion engine, CLI, profiles, debug tools
 |-- universal_spp_plugin/  # Painter plugin and bundled converter location
-|-- build.ps1              # builds and stages uspp_tool.exe
+|-- build.py               # builds the converter and packs the plugin
 |-- requirements.txt       # runtime dependencies
 |-- requirements-dev.txt   # build and maintainer dependencies
 |-- NOTICE.md              # trademark and usage notices

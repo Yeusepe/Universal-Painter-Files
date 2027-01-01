@@ -65,7 +65,7 @@ class ReleaseParsingTests(unittest.TestCase):
         self.assertIsNone(updater.select_latest_release([{"tag_name": "release-99-test"}]))
 
     def test_release_candidate_user_is_offered_the_final_update(self):
-        release = {"tag_name": "v0.1.16", "assets": [{"name": "universal_spp_plugin-0.1.16.zip",
+        release = {"tag_name": "v0.1.16", "assets": [{"name": updater.asset_name_for_version("0.1.16"),
             "browser_download_url": "https://example.test/final.zip", "digest": "sha256:" + "A" * 64}]}
         with mock.patch.object(updater.urllib.request, "urlopen", side_effect=lambda *args, **kwargs: io.BytesIO(json.dumps([release]).encode("utf-8"))):
             self.assertEqual(updater.get_latest_update("0.1.16-rc.1").version, "0.1.16")
@@ -81,7 +81,7 @@ class ReleaseParsingTests(unittest.TestCase):
             "assets": [
                 {"name": "unrelated.zip", "digest": "sha256:" + "B" * 64},
                 {
-                    "name": "universal_spp_plugin-0.1.8.zip",
+                    "name": updater.asset_name_for_version("0.1.8"),
                     "browser_download_url": "https://example.test/plugin.zip",
                     "digest": "sha256:" + sha,
                 }
@@ -89,11 +89,11 @@ class ReleaseParsingTests(unittest.TestCase):
         }
         info = updater.update_info_from_release(release)
         self.assertEqual(info.version, "0.1.8")
-        self.assertEqual(info.asset_name, "universal_spp_plugin-0.1.8.zip")
+        self.assertEqual(info.asset_name, updater.asset_name_for_version("0.1.8"))
         self.assertEqual(info.sha256, sha.lower())
 
     def test_missing_or_invalid_selected_digest_never_uses_another_asset_or_release_text(self):
-        name = "universal_spp_plugin-0.1.8.zip"
+        name = updater.asset_name_for_version("0.1.8")
         for digest in (None, "", "sha256:short", "sha512:" + "A" * 64):
             with self.subTest(digest=digest), self.assertRaisesRegex(updater.UpdateError, "SHA-256 digest"):
                 updater.update_info_from_release({"tag_name": "v0.1.8", "body": "A" * 64,
@@ -200,6 +200,28 @@ class ZipValidationTests(unittest.TestCase):
                     updater.validate_update_zip(zip_path)
 
 
+class PlatformTests(unittest.TestCase):
+    def test_every_kind_of_computer_has_its_own_package(self):
+        for system, machine, suffix in (("Windows", "AMD64", ""), ("Darwin", "arm64", "-macos-arm64"),
+                                        ("Darwin", "x86_64", "-macos-x64"), ("Linux", "x86_64", "-linux-x64")):
+            with self.subTest(system=system, machine=machine), \
+                    mock.patch.object(updater.platform, "system", return_value=system), \
+                    mock.patch.object(updater.platform, "machine", return_value=machine):
+                self.assertEqual(updater.asset_name_for_version("v1.2.3"), f"universal_spp_plugin-1.2.3{suffix}.zip")
+
+    @unittest.skipIf(os.name == "nt", "Windows has no such permission")
+    def test_programs_can_be_started_after_an_update(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            program = zipfile.ZipInfo("universal_spp_plugin/bin/uspp_tool/uspp_tool")
+            program.external_attr = 0o100755 << 16
+            with zipfile.ZipFile(Path(tmp, "update.zip"), "w") as archive:
+                archive.writestr(program, "#!/bin/sh\n")
+                archive.writestr("universal_spp_plugin/__init__.py", "")
+            updater.safe_extract(Path(tmp, "update.zip"), tmp)
+            self.assertTrue(os.access(Path(tmp, program.filename), os.X_OK))
+            self.assertFalse(os.access(Path(tmp, "universal_spp_plugin/__init__.py"), os.X_OK))
+
+
 class InstallTests(unittest.TestCase):
     def test_interrupted_replacement_restores_original_or_retains_its_backup(self):
         for interrupted in ("install", "rollback"):
@@ -301,7 +323,7 @@ assert all((root / 'lib' / '_vendor' / 'packaging' / name).is_file() for name in
             make_zip(archive, {"universal_spp_plugin/__init__.py": "# new\n"})
             info = updater.update_info_from_release({"tag_name": "v0.1.8", "body": "0" * 64,
                 "assets": [{"name": "other.zip", "digest": "sha256:" + "0" * 64},
-                           {"name": "universal_spp_plugin-0.1.8.zip", "browser_download_url": "https://example.test/update.zip",
+                           {"name": updater.asset_name_for_version("0.1.8"), "browser_download_url": "https://example.test/update.zip",
                             "digest": "sha256:" + updater.sha256_file(archive)}]})
             downloads = []
             def download(url, path, **kwargs):

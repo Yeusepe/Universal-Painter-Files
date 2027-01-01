@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import tempfile
@@ -73,7 +74,10 @@ def compare_versions(left, right):
 
 
 def asset_name_for_version(version):
-    return f"{_ZIP_ROOT}-{normalize_version(version)}.zip"
+    """Each release has one ZIP for every kind of computer. The one for Windows has no suffix."""
+    system = {"Darwin": "macos", "Linux": "linux"}.get(platform.system())
+    machine = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
+    return f"{_ZIP_ROOT}-{normalize_version(version)}{f'-{system}-{machine}' if system else ''}.zip"
 
 
 def settings_dir(base_dir=None):
@@ -298,6 +302,8 @@ def safe_extract(zip_path, dest_dir):
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with z.open(info) as src, open(target, "wb") as dst:
                 shutil.copyfileobj(src, dst)
+            if info.external_attr >> 16 & 0o111:  # A program, which Mac and Linux only start with this permission.
+                os.chmod(target, 0o755)
 
 
 def _download_url(url, path, timeout=60, progress=None):

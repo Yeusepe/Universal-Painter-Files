@@ -22,6 +22,7 @@ python spp_downgrader\uspp_tool.py convert MyProject.spp --target 10 -o MyProjec
 | --- | --- |
 | `convert <in.spp> --target <version> -o <out.spp>` | Packs and builds at once. `--keep-uspp <path>` keeps the archive. |
 | `pack <in.spp> -o <out.uspp>` | Stores a project in an archive. |
+| `batch <projects and folders…>` | Packs many projects at once. See below. |
 | `info --uspp <file>` | Shows which version saved the project, and what it can become. |
 | `plan --uspp <file> --target <version>` | Shows what a conversion would lose, as JSON. |
 | `build --uspp <file> --target <version> -o <out.spp>` | Builds a project for a version. |
@@ -34,14 +35,35 @@ An output appears only when it is complete, so a failure leaves the previous fil
 code is 2 when the project cannot be used, 3 when there is no conversion to the version, and 1 for any
 other failure.
 
+### Many projects at once
+
+```powershell
+python spp_downgrader\uspp_tool.py batch D:\Projects --recursive -o D:\Universal --dry-run
+```
+
+Without `-o`, each `.uspp` goes beside its project. A project that fails is reported and the others
+continue; the exit code is then 1. Every new archive is compared with its project, byte by byte.
+
+| Option | What it does |
+| --- | --- |
+| `--dry-run` | Only shows what would happen. |
+| `--overwrite` | Moves a `.uspp` that exists to the Recycle Bin or Trash, and replaces it. |
+| `--recycle-sources` | Moves each `.spp` to the Recycle Bin or Trash once its archive is checked. |
+| `--workers <n>` | How many projects are packed at the same time. |
+
+Nothing is ever deleted for good: where there is no Recycle Bin, the files stay and it says so. Like
+`pack`, this cannot capture images, because Painter draws them. An older Painter then shows some
+features empty, which the plugin's **Save as Universal...** avoids.
+
 Close Painter's copy of a project before you replace it: Painter keeps caches of open projects.
 
 ## Versions
 
 The version comes from the last save inside the project, not from its file name.
 
-- **Same version:** the project is rebuilt exactly.
-- **Newer version:** the project is rebuilt exactly, and Painter upgrades it when it opens.
+- **Same version:** the project is rebuilt exactly, without its texture cache. Painter computes that
+  again, and it can be more than half of the file.
+- **Newer version:** the same, and Painter upgrades it when it opens.
 - **Older version:** it goes down one step at a time: 12.2 → 12.1 → 12 → 11 → 10 → 9 → 8.1.
 
 Patch releases share a format. A version between two steps gets the format of the lower one: for 8.3
@@ -57,7 +79,6 @@ the project is built as 8.1.
 - Shaders get stand-ins for functions that Painter 10 and older do not have.
 - Painter 8 does not get Substance graphs that were made for a newer engine, because it crashes on
   them. This check needs the optional `py7zr`.
-- The texture cache is left out. Painter computes it again.
 
 A converted project can still look different where the older Painter lacks a feature. Keep the original.
 
@@ -67,6 +88,7 @@ A converted project can still look different where the older Painter lacks a fea
 | --- | --- |
 | `archive.py` | The `.uspp` file: a ZIP with the bytes of every dataset and JSON that describes them. |
 | `pack.py`, `build.py` | Project to archive, and archive to project. |
+| `batch.py`, `trash.py` | Many projects at once, and the Recycle Bin. |
 | `native.py` | HDF5, the container of a `.spp`, without losing how data is stored. |
 | `hbo.py` | Painter's object streams, as one tree of objects and fields. |
 | `profile.py` | The data files in `profiles/`, and the steps between two versions. |
