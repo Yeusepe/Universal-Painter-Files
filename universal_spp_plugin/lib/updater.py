@@ -17,7 +17,7 @@ import zipfile
 from ._vendor.packaging.version import InvalidVersion, Version
 
 
-PLUGIN_VERSION = "0.1.17"
+PLUGIN_VERSION = "0.1.18"
 OWNER = "Yeusepe"
 REPO = "Universal-Painter-Files"
 RELEASES_API_URL = f"https://api.github.com/repos/{OWNER}/{REPO}/releases"
