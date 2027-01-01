@@ -42,8 +42,8 @@ class EngineArchiveTests(unittest.TestCase):
                     asset = project.asset(reference.resource)
                     self.assertEqual(asset.read(), prepared.data)
                     exported = asset.export(base / "out.png", format="png", alpha="straight").read_bytes()
-                np.testing.assert_array_equal(pyspng.c.spng_decode_image_bytes(exported, layout),
-                                              pyspng.c.spng_decode_image_bytes(original, layout))
+                np.testing.assert_array_equal(pyspng.c.spng_decode_image_bytes(exported, layout, 0),
+                                              pyspng.c.spng_decode_image_bytes(original, layout, 0))
 
     def test_legacy_plan_detects_openpbr_through_explicit_payload_reference(self):
         with tempfile.TemporaryDirectory() as directory:

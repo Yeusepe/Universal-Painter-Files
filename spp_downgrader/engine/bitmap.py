@@ -76,7 +76,7 @@ def pixels(png):
         raise ValueError(f"PNG images need 8 or 16 bits per sample, not {depth}")
     form = pyspng.c.SPNG_FMT_RGBA8 if depth == 8 else pyspng.c.SPNG_FMT_RGBA16 if color else pyspng.c.SPNG_FMT_GA16
     try:
-        image = pyspng.c.spng_decode_image_bytes(png, form)
+        image = pyspng.c.spng_decode_image_bytes(png, form, pyspng.c.SPNG_DECODE_TRNS)
     except Exception as problem:
         raise ValueError(f"The PNG cannot be decoded: {problem}") from problem
     return image[..., [2, 1, 0, 3]] if depth == 8 else image if color else image[..., 0]

@@ -4,6 +4,6 @@ lz4
 numpy
 mmh3
 pylibjpeg-openjpeg>=2.5,<3  # reads the JPEG 2000 maps that Painter 8 and 9.0 cannot
-pyspng>=0.1.4,<0.2  # 0.2 changed the decoder that engine/bitmap.py calls
+pyspng>=0.2
 # py7zr is optional — used only for a substance-graph format check and skipped
 # gracefully if absent. It lives in requirements-dev.txt so the built exe bundles it.

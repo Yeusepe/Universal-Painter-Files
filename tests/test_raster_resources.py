@@ -40,6 +40,14 @@ class BitmapTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pixels(broken)
 
+    def test_a_palette_keeps_its_transparency(self):
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+        image = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 1, 8, 3, 0, 0, 0))
+                 + chunk(b"PLTE", bytes([10, 20, 30, 40, 50, 60])) + chunk(b"tRNS", bytes([0, 123]))
+                 + chunk(b"IDAT", zlib.compress(bytes([0, 0, 1]))) + chunk(b"IEND", b""))
+        self.assertEqual(pixels(image).tolist(), [[[30, 20, 10, 0], [60, 50, 40, 123]]])
+
     def test_the_compressed_pixels_end_the_resource(self):
         samples = [16, 32, 48, 255] * 4096 + list(os.urandom(256))
         image = png(64, len(samples) // 256, 6, samples)

@@ -38,7 +38,7 @@ class AssetTests(unittest.TestCase):
                 asset.export(self.base/'unasserted.png',format='png')
             self.assertFalse((self.base/'unasserted.png').exists())
             output = asset.export(self.base/'numeric.png',format='png',alpha='straight')
-            decoded = pyspng.c.spng_decode_image_bytes(output.read_bytes(),pyspng.c.SPNG_FMT_RGBA8)
+            decoded = pyspng.c.spng_decode_image_bytes(output.read_bytes(),pyspng.c.SPNG_FMT_RGBA8,0)
             self.assertEqual(decoded.tobytes(), expected)
             asset.export(self.base/'pixels.bin',format='pixels')
             self.assertEqual((self.base/'pixels.bin').read_bytes(),expected)
@@ -84,7 +84,7 @@ class AssetTests(unittest.TestCase):
                     image=project.asset(URL).image()
                     self.assertEqual(image.pixels,pixels)
                     if layout=='LUM8':
-                        decoded=pyspng.c.spng_decode_image_bytes(image.to_png(),pyspng.c.SPNG_FMT_G8)
+                        decoded=pyspng.c.spng_decode_image_bytes(image.to_png(),pyspng.c.SPNG_FMT_G8,0)
                         self.assertEqual(decoded.tobytes(),pixels)
                     else:
                         with self.assertRaises(USPPError):
