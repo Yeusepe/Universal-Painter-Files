@@ -108,7 +108,7 @@ class EngineArchiveTests(unittest.TestCase):
                                     capture_output=True, text=True, encoding="utf-8", timeout=30)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             with Archive(archive) as project:
-                self.assertEqual(project.manifest["format_version"], 2)
+                self.assertEqual(project.manifest["format_version"], 3)
                 self.assertEqual(project.problems(), [])
                 self.assertEqual(project.read_dataset("paint/custom.bin"), payload)
 

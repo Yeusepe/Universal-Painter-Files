@@ -160,6 +160,12 @@ The archive contains:
 - `structure.json`, `groups.json`, and `datasets.json`, which describe the HDF5
   tree and creation properties.
 - `data/*.bin`, the raw dataset payloads needed to rebuild a native `.spp`.
+- `data/*.jxl`, the pixels of large images, without loss. Painter's own bytes are
+  made from them again when a project is built.
+
+`format_version` in `manifest.json` says how the archive is written. An archive
+without it is an old one. Every older archive still opens, but one from a newer
+version of Universal SPP needs that version.
 
 That makes `.uspp` the handoff format. It is not a Painter-native project file;
 it is the portable package Universal SPP can rebuild for a target version.
@@ -228,7 +234,7 @@ they are attached to the run of the **Plugin** workflow.
 - Windows, macOS or Linux.
 - Python 3.11 or newer for source use.
 - Runtime Python packages: `h5py`, `numpy`, `mmh3`, `lz4`, `pyspng`,
-  `pylibjpeg-openjpeg`, `Send2Trash`.
+  `imagecodecs`, `Send2Trash`.
 - Maintainer and build packages: `pyinstaller`, `py7zr`, `minidump`.
 
 The plugin itself is a normal Painter Python plugin. It does not use admin

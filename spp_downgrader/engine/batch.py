@@ -2,15 +2,16 @@
 from concurrent.futures import ProcessPoolExecutor
 import contextlib
 import io
+from multiprocessing import parent_process
 import os
 from pathlib import Path
 import tempfile
+from threading import Thread
 
 import h5py
 
-from . import native
+from . import images, native
 from .archive import Archive
-from .jpeg2000 import end_with_parent
 from .pack import pack
 from .trash import recycle
 
@@ -38,7 +39,7 @@ def run(inputs, *, folder=None, recursive=False, overwrite=False, recycle_source
             failed += 1
         elif (source, output) not in jobs:
             jobs.append((source, output))
-    with ProcessPoolExecutor(workers, initializer=end_with_parent) as pool:
+    with ProcessPoolExecutor(workers, initializer=_start) as pool:
         started = [(source, pool.submit(_check if dry_run else _pack, source, output, overwrite, recycle_sources))
                    for source, output in jobs]
         for source, result in started:
@@ -49,6 +50,15 @@ def run(inputs, *, folder=None, recursive=False, overwrite=False, recycle_source
                 failed += 1
     print(f"{len(jobs)} projects, {failed} failed")
     return failed
+
+
+def _start():
+    """Each process works on one project, and must not stay forever when the batch is stopped."""
+    def wait():
+        parent_process().join()
+        os._exit(1)
+    images.WORKERS = 1
+    Thread(target=wait, daemon=True).start()
 
 
 def _check(source, output, overwrite, recycle_source):
@@ -80,6 +90,6 @@ def compare(source, packed):
     """Make sure that the archive holds every byte of the project before anything is thrown away."""
     with h5py.File(source) as file, Archive(packed) as archive:
         for name in archive.datasets:
-            with archive.open(archive.payload(name)) as stored:
+            with io.BytesIO(archive.data(name)) if archive.image(name) else archive.open(archive.payload(name)) as stored:
                 if any(stored.read(len(block)) != block for block in native.read_blocks(file[name])) or stored.read(1):
                     raise ValueError(f"{name} was not stored correctly")

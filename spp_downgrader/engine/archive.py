@@ -7,10 +7,14 @@ from pathlib import Path
 import tempfile
 import zipfile
 
+from . import images
 from .capture_plan import STACK
 from .hbo import is_hbo
 
 CAPTURES, BUDGET = "raster/manifest.json", 512 * 1024 * 1024
+
+# 1: archives that do not say. 2: every dataset is a member. 3: images can be stored as JPEG XL, and members as LZMA.
+FORMAT = 3
 
 
 @contextmanager
@@ -42,6 +46,10 @@ class Archive(zipfile.ZipFile):
         return json.loads(self.read(name))
 
     @property
+    def format(self):
+        return self.manifest.get("format_version", 1)
+
+    @property
     def version(self):
         """The Painter version that saved the project, such as '12.1' or '12.1.5', or None."""
         for version in (self.manifest.get("created_version"), self.metadata.get("painter_version")):
@@ -49,11 +57,22 @@ class Archive(zipfile.ZipFile):
                 parts = [version["major"], version.get("minor") or 0, version.get("patch")]
                 return ".".join(str(part) for part in parts if part is not None)
 
+    def image(self, dataset):
+        """How an image is stored, or None for datasets that are a member as they are."""
+        return self.datasets.get(dataset, {}).get("image")
+
     def payload(self, dataset):
-        """The member that holds a dataset. Early archives do not record it."""
-        return self.datasets.get(dataset, {}).get("data_file") or f"data/{dataset.replace('/', '_')}.bin"
+        """The member that holds a dataset, or the start of an image. Early archives do not record it."""
+        entry = self.image(dataset) or self.datasets.get(dataset, {})
+        return entry.get("data_file") or f"data/{dataset.replace('/', '_')}.bin"
+
+    def image_parts(self, dataset):
+        image = self.image(dataset)
+        return self.read(image["data_file"]), image["level"], [self.read(name) for name in image["pixels"]]
 
     def data(self, dataset):
+        if image := self.image(dataset):
+            return images.restore(*self.image_parts(dataset), image["sha256"])
         return self.read(self.payload(dataset))
 
     def start(self, dataset, size):

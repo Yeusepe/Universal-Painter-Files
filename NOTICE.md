@@ -10,9 +10,10 @@ These licensed library files are separate from the independently written
 Painter interoperability code described below.
 
 The built converter also contains
-[pylibjpeg-openjpeg](https://pypi.org/project/pylibjpeg-openjpeg/) (MIT) with the
-OpenJPEG library (BSD-2-Clause), which reads JPEG 2000 images. Both license texts
-are in the converter's `_internal/pylibjpeg_openjpeg-*.dist-info` folder.
+[imagecodecs](https://pypi.org/project/imagecodecs/) (BSD-3-Clause) with the OpenJPEG,
+libjxl, Highway, Brotli and Little CMS libraries, which read and write JPEG 2000 and
+JPEG XL images. The license texts are in the converter's `_internal/imagecodecs/licenses`
+and `_internal/imagecodecs-*.dist-info` folders.
 
 ## Unofficial project
 

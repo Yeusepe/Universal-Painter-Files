@@ -3,7 +3,7 @@ h5py
 lz4
 numpy
 mmh3
-pylibjpeg-openjpeg>=2.5,<3  # reads the JPEG 2000 maps that Painter 8 and 9.0 cannot
+imagecodecs>=2026.1.14  # JPEG 2000 and JPEG XL images
 pyspng>=0.2
 Send2Trash>=2.1,<3  # moves files to the Recycle Bin or Trash
 pywin32; sys_platform == "win32"

@@ -25,11 +25,12 @@ import traceback
 import h5py
 
 from engine import batch, capture_plan, hbo, losses, profile, settings, shaders
-from engine.archive import BUDGET, Archive, summarize
+from engine.archive import BUDGET, FORMAT, Archive, summarize
 from engine.build import build
 from engine.migrate import Migration
 from engine.pack import TOOL_VERSION, pack
 
+NEWER = "this .uspp was saved by a newer version of Universal SPP; update the plugin to open it"
 SDK_EDITS = "this .uspp has SDK edits, which cannot be written into a .spp yet"
 
 
@@ -48,6 +49,8 @@ def direction(source, target):
 
 
 def problem_with(archive):
+    if archive.format > FORMAT:
+        return NEWER
     if archive.manifest.get("authored_document") is not None:
         return SDK_EDITS
     if not archive.version:
@@ -65,7 +68,7 @@ def cmd_info(args):
         version = archive.version
         print(json.dumps({"created_version": version and profile.version_label(version), "source_revision": version}
                          | {key: archive.manifest.get(key) for key in (
-                             "supported_versions", "format_version", "tool_version", "source_file")}, indent=2))
+                             "supported_versions", "tool_version", "source_file")} | {"format_version": archive.format}, indent=2))
     return 0
 
 

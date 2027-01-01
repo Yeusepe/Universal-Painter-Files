@@ -31,6 +31,10 @@ python spp_downgrader\uspp_tool.py convert MyProject.spp --target 10 -o MyProjec
 `pack` and `convert` take the captured images with `--raster-capture-dir`, and `--raster-budget-mb`
 limits their size. If one that is needed is missing, they stop.
 
+Archives are format 3: images are kept as lossless JPEG XL when that is smaller and gives back exactly
+the bytes that Painter stored, which `pack` checks for each one. `info` shows an archive's format. One
+without a format counts as 1; formats 1 to 3 open, and newer ones are refused.
+
 An output appears only when it is complete, so a failure leaves the previous file as it was. The exit
 code is 2 when the project cannot be used, 3 when there is no conversion to the version, and 1 for any
 other failure.
