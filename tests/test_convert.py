@@ -47,6 +47,14 @@ class CommandLineTests(unittest.TestCase):
                 self.assertEqual(self.saved_version(output), version)
         self.assertEqual(self.saved_version(self.source), (12, 1, 5))
 
+    def test_names_can_be_in_any_language(self):
+        source, packed, output = (self.base / f"プロジェクト{suffix}" for suffix in (".spp", ".uspp", " 10.spp"))
+        self.source.rename(source)
+        for command in (("pack", source, "-o", packed), ("build", "--uspp", packed, "--target", "10", "-o", output),
+                        ("batch", source, "-o", self.base / "出力")):
+            self.assertIn("プロジェクト", self.run_tool(*command, PYTHONIOENCODING="cp1252").stdout)
+        self.assertEqual(self.saved_version(output), (10, 0, 0))
+
     def test_convert_keeps_the_archive_only_when_asked(self):
         output, kept = self.base / "new.spp", self.base / "kept.uspp"
         self.run_tool("convert", self.source, "--target", "9", "-o", output)

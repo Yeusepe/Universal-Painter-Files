@@ -207,6 +207,8 @@ def main():
             argument("--dry-run", action="store_true", help="only show what would happen"),
             argument("--workers", type=int, choices=range(1, 62), metavar="N", default=4, help="projects at the same time"))
     command(cmd_raster_plan, project, argument("--targets", default="all-lower"), argument("-o", "--output"))
+    for stream in (sys.stdout, sys.stderr):  # Windows would fail on file names in other languages.
+        stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     args = parser.parse_args()
     gc.disable()  # It would search a million small objects again and again, and this process ends soon.
     sys.exit(args.run(args))
